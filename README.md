@@ -271,6 +271,16 @@ Works out of the box with:
 #### What you can ask your agent:
 > *"Search my vault: what repeated architectural patterns or attendance features did we build in July?"*
 > *"Have we solved a PostgreSQL connection pool leak before? Show me the exact code we used."*
+> *"What past agent sessions touched `AttendanceRosterCard.tsx`, and what commits were made?"*
+
+#### Native MCP Tools Exposed to AI Agents:
+| Tool Name | Key Arguments | Description |
+| :--- | :--- | :--- |
+| `search_past_solutions` | `query`, `limit=5` | Section-weighted search across past sessions (Title 10x, Files 5x, Commits 5x). |
+| `get_past_solution_details` | `conversation_id`, `section='summary'` | Token-efficient dev card reader (`summary` [default, ~50 lines], `full`, `files`, `commits`, `turn_N`). |
+| `get_file_past_context` | `file_path`, `limit=5` | **AI Git Blame**: Chronological timeline of past agent sessions and git commits that touched a file. |
+| `search_past_commits` | `query`, `limit=5` | Searches specifically through Git commit messages and commands executed across past agent sessions. |
+| `query_knowledge_graph` | `query`, `mode='neighbors'`, `limit=10` | Queries the Graphify 3D Knowledge Graph (`neighbors` connections, `communities`, or `stats` hubs). |
 
 ---
 
