@@ -21,7 +21,7 @@ def discover_antigravity_sources() -> List[Tuple[str, Path]]:
         ("antigravity-cli", home / ".gemini" / "antigravity-cli" / "brain"),
         ("antigravity-ide", home / ".gemini" / "antigravity-ide" / "brain"),
     ]
-    
+
     # Also support custom environment variable overrides
     env_custom = os.environ.get("ANTIGRAVITY_BRAIN_DIR")
     if env_custom:

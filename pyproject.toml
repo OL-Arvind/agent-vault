@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-vault"
-version = "0.1.6"
+version = "0.2.0"
 description = "Turn local AI coding agent sessions into a queryable knowledge graph and searchable second brain."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -51,3 +51,15 @@ agent-vault = "agent_vault.cli:main"
 Homepage = "https://github.com/OL-Arvind/agent-vault"
 Repository = "https://github.com/OL-Arvind/agent-vault"
 Issues = "https://github.com/OL-Arvind/agent-vault/issues"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501"]

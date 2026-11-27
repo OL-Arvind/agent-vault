@@ -4,7 +4,7 @@ import webbrowser
 import re
 import time
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 import click
 from rich.console import Console
 from rich.table import Table
@@ -12,7 +12,9 @@ from rich.panel import Panel
 
 from agent_vault.config import discover_antigravity_sources, get_default_vault_dir
 from agent_vault.extractors.antigravity import AntigravityExtractor
+from agent_vault.extractors.claude_code import ClaudeCodeExtractor
 from agent_vault.graph import build_knowledge_graph
+from agent_vault.db import sync_vault_to_db
 from agent_vault.mcp_server import search_vault, find_artifacts, run_mcp_server
 from agent_vault import __version__
 
@@ -25,7 +27,7 @@ if sys.platform == "win32":
     except Exception:
         pass
 
-console = Console(highlight=False, legacy_windows=False)
+console = Console(highlight=False, legacy_windows=False, width=120)
 
 @click.group()
 @click.version_option(__version__, prog_name="agent-vault")
@@ -37,12 +39,6 @@ def main():
 def scan():
     """Discover AI agent session directories on this machine."""
     console.print(Panel.fit("[bold cyan]Agent-Vault Discovery[/bold cyan]\nScanning local system for agent session directories...", border_style="cyan"))
-    
-    sources = discover_antigravity_sources()
-    if not sources:
-        console.print("[yellow]No Antigravity session directories found.[/yellow]")
-        console.print("Make sure you have run Antigravity on this machine, or set ANTIGRAVITY_BRAIN_DIR.")
-        return
 
     table = Table(title="Detected Agent Sources", show_header=True, header_style="bold magenta")
     table.add_column("Agent / Surface", style="dim")
@@ -50,10 +46,29 @@ def scan():
     table.add_column("Sessions Found", justify="right")
 
     total_sessions = 0
+
+    # 1. Antigravity Sources
+    sources = discover_antigravity_sources()
     for label, path in sources:
-        count = sum(1 for item in path.iterdir() if item.is_dir() and (item / ".system_generated" / "logs" / "transcript.jsonl").exists())
-        total_sessions += count
-        table.add_row(label, str(path), str(count))
+        if path.exists():
+            count = sum(1 for item in path.iterdir() if item.is_dir() and (item / ".system_generated" / "logs" / "transcript.jsonl").exists())
+            total_sessions += count
+            table.add_row(label, str(path), str(count))
+
+    # 2. Claude Code Sources
+    try:
+        claude_sessions = ClaudeCodeExtractor().discover_sessions()
+        if claude_sessions:
+            claude_path = str(Path.home() / ".claude" / "projects")
+            table.add_row("Claude Code CLI", claude_path, str(len(claude_sessions)))
+            total_sessions += len(claude_sessions)
+    except Exception:
+        pass
+
+    if total_sessions == 0:
+        console.print("[yellow]No AI agent session transcripts found.[/yellow]")
+        console.print("Make sure you have run Antigravity or Claude Code on this machine.")
+        return
 
     console.print(table)
     console.print(f"[green][+] Found {total_sessions} active agent sessions ready to vault.[/green]")
@@ -106,25 +121,31 @@ def build(output, force):
     mode_label = "Full Rebuild" if force else "Incremental Sync"
     console.print(Panel.fit(f"[bold green]Building Agent-Vault[/bold green]\nDestination: [cyan]{vault_dir}[/cyan]\nMode: [bold]{mode_label} (Read-Only on source files)[/bold]", border_style="green"))
 
-    extractor = AntigravityExtractor()
-    sessions = extractor.discover_sessions()
+    extractors = [AntigravityExtractor(), ClaudeCodeExtractor()]
+    all_sessions = []
+    for ext in extractors:
+        try:
+            for label, s_path in ext.discover_sessions():
+                all_sessions.append((ext, label, s_path))
+        except Exception:
+            pass
 
-    if not sessions:
+    if not all_sessions:
         console.print("[red]No sessions found to extract. Run 'agent-vault scan' first.[/red]")
         return
 
-    console.print(f"[*] Checking {len(sessions)} sessions...")
+    console.print(f"[*] Checking {len(all_sessions)} sessions across {len(extractors)} agent extractors...")
     seen = set()
     newly_processed = 0
 
-    with console.status("[bold green]Extracting and cleaning session transcripts...") as status:
-        for label, session_dir in sessions:
-            conv_id = session_dir.name
+    with console.status("[bold green]Extracting and cleaning session transcripts..."):
+        for ext, label, s_path in all_sessions:
+            conv_id = s_path.stem if s_path.is_file() else s_path.name
             if conv_id in seen:
                 continue
 
             out_file = vault_dir / f"conv_{conv_id}.md"
-            t_file = session_dir / ".system_generated" / "logs" / "transcript.jsonl"
+            t_file = s_path if s_path.is_file() else (s_path / ".system_generated" / "logs" / "transcript.jsonl")
 
             # Incremental check: if card exists and is newer than transcript, skip expensive parsing
             if not force and out_file.exists() and t_file.exists():
@@ -135,22 +156,34 @@ def build(output, force):
                 except Exception:
                     pass
 
-            parsed = extractor.parse_session(session_dir)
-            if not parsed or not parsed["turns"]:
+            parsed = ext.parse_session(s_path)
+            if not parsed or not parsed.get("turns"):
                 continue
 
-            md_content = extractor.render_markdown(conv_id, label, parsed)
+            md_content = ext.render_markdown(conv_id, label, parsed)
             out_file.write_text(md_content, encoding="utf-8")
 
             seen.add(conv_id)
             newly_processed += 1
 
+    if newly_processed == 0 and not force:
+        html_file = vault_dir / "graphify-out" / "graph.html"
+        graph_json = vault_dir / "graphify-out" / "graph.json"
+        db_file = vault_dir / "vault.db"
+        if (html_file.exists() or graph_json.exists()) and db_file.exists():
+            console.print("[green][+] Vault, SQLite FTS5 index, and Knowledge Graph are already up to date. (Use --force to rebuild)[/green]")
+            return
+
     # Master INDEX.md
     vault_index = rebuild_index_file(vault_dir)
     console.print(f"[green][+] Vault updated: {newly_processed} new/modified cards ({len(vault_index)} total in INDEX.md)[/green]")
 
+    # Sync SQLite FTS5 Database
+    synced_db = sync_vault_to_db(vault_dir, force=force)
+    console.print(f"[green][+] SQLite FTS5 index synchronized ({synced_db} cards updated in vault.db)[/green]")
+
     # Build Graph
-    with console.status("[bold cyan]Constructing Knowledge Graph & Community Clusters...") as status:
+    with console.status("[bold cyan]Constructing Knowledge Graph & Community Clusters..."):
         graph_res = build_knowledge_graph(vault_dir)
 
     console.print(f"[bold green][+] Knowledge Graph Compiled![/bold green] ({graph_res.get('nodes', 0)} nodes, {graph_res.get('edges', 0)} edges)")
@@ -161,19 +194,22 @@ def build(output, force):
         console.print("[yellow][!] Graphify was not detected to compile graph.html.[/yellow]")
         console.print("    Please install Graphify: [bold cyan]uv tool install graphifyy[/bold cyan] (or [bold cyan]pip install graphifyy[/bold cyan])")
         console.print("    Then re-run: [bold]agent-vault build[/bold]")
-    console.print(f"\n[cyan]Tip: Run [bold]agent-vault view[/bold] to open your interactive graph in the browser.[/cyan]")
+    console.print("\n[cyan]Tip: Run [bold]agent-vault view[/bold] to open your interactive graph in the browser.[/cyan]")
 
 @main.command()
 @click.option("--output", "-o", type=click.Path(), default=None, help="Vault directory.")
 @click.option("--interval", "-i", type=int, default=15, help="Polling interval in seconds (default: 15).")
-def watch(output, interval):
+@click.option("--with-graph", is_flag=True, help="Recompile full 3D Knowledge Graph on updates (slower, resource-intensive).")
+def watch(output, interval, with_graph):
     """Continuously monitor agent session directories for new chats and auto-update the vault."""
     vault_dir = Path(output) if output else get_default_vault_dir()
     vault_dir.mkdir(parents=True, exist_ok=True)
 
+    mode_note = "Auto-compiling 3D Graph on changes" if with_graph else "Fast Dev-Card & Index sync (Graph untouched)"
     console.print(Panel.fit(
         f"[bold cyan]Agent-Vault Background Watcher[/bold cyan]\n"
         f"Monitoring active agent sources every [green]{interval}s[/green]...\n"
+        f"Mode: [bold]{mode_note}[/bold]\n"
         f"Destination Vault: [dim]{vault_dir}[/dim]\n"
         f"Press [bold red]Ctrl+C[/bold red] to stop.",
         border_style="cyan"
@@ -223,10 +259,14 @@ def watch(output, interval):
                         known_mtimes[str(t_path)] = mtime
                         console.print(f"  [cyan]✓[/cyan] Synced: [bold]{parsed['title'][:55]}[/bold] (`{conv_id[:8]}`)")
 
-                # Refresh Index and Graph
+                # Refresh Index & SQLite FTS5 database
                 rebuild_index_file(vault_dir)
-                build_knowledge_graph(vault_dir)
-                console.print(f"[green]✓ Vault & Knowledge Graph updated.[/green]\n")
+                sync_vault_to_db(vault_dir)
+                if with_graph:
+                    build_knowledge_graph(vault_dir)
+                    console.print("[green]✓ Vault cards, SQLite FTS5, and Knowledge Graph updated.[/green]\n")
+                else:
+                    console.print("[green]✓ Vault cards, SQLite FTS5 & INDEX.md synced. (Run 'agent-vault build' to refresh graph)[/green]\n")
 
             time.sleep(interval)
     except KeyboardInterrupt:
@@ -251,7 +291,7 @@ def view(dir):
             return
 
     if not html_file.exists():
-        console.print(f"[red]Graphify is required to generate the interactive graph visualizer.[/red]")
+        console.print("[red]Graphify is required to generate the interactive graph visualizer.[/red]")
         console.print("Please install Graphify: [bold cyan]uv tool install graphifyy[/bold cyan] (or [bold cyan]pip install graphifyy[/bold cyan])")
         console.print("Then run: [bold]agent-vault build[/bold]")
         return
@@ -271,15 +311,16 @@ def search(query, limit, no_recency):
         console.print(f"[yellow]No past solutions found matching '{query_str}'.[/yellow]")
         return
 
-    table = Table(title=f"Results for '{query_str}'", show_header=True, header_style="bold green")
+    table = Table(title=f"Results for '{query_str}'", show_header=True, header_style="bold green", expand=False)
     table.add_column("ID", style="bold cyan", width=10)
     table.add_column("Date", style="dim", width=12)
     table.add_column("Score", style="bold yellow", justify="right", width=8)
-    table.add_column("Conversation Topic", width=32)
+    table.add_column("Topic", width=32)
     table.add_column("Snippet")
 
     for r in results:
-        table.add_row(r["conversation_id"][:8], r["date"][:10], str(r["score"]), r["title"][:30], r["snippet"][:100] + "...")
+        clean_snip = re.sub(r'\s+', ' ', r["snippet"]).strip()
+        table.add_row(r["conversation_id"][:8], r["date"][:10], str(r["score"]), r["title"][:30], clean_snip[:60] + "...")
 
     console.print(table)
     console.print("\n[dim]Tip: Run [bold cyan]agent-vault show <ID>[/bold cyan] to view the full dev card & code solution.[/dim]")
@@ -301,7 +342,7 @@ def show(conv_id, open_editor):
     """View the full Markdown dev card and code solution for a conversation ID."""
     vault_dir = get_default_vault_dir()
     clean_id = conv_id.replace("conv_", "").strip().lower()
-    
+
     # Try exact match or partial match
     target = vault_dir / f"conv_{clean_id}.md"
     if not target.exists():

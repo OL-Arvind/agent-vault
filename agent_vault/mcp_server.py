@@ -1,3 +1,4 @@
+import sys
 import json
 import re
 import math
@@ -17,22 +18,60 @@ READ_ONLY_TOOL_ANNOTATIONS = {
 }
 
 _GRAPH_CACHE: Optional[Dict[str, Any]] = None
+_GRAPH_CACHE_MTIME: float = 0.0
+_CARDS_CACHE: Dict[str, Dict[str, Any]] = {}
+
+DEVELOPER_SHORT_TOKENS = {
+    "go", "c", "c#", "c++", "ts", "js", "py", "rs", "rb", "db", "s3",
+    "ui", "ux", "ai", "ml", "ip", "os", "pr", "id", "ci", "cd", "io",
+    "sh", "vm", "k8", "k8s"
+}
+ENGLISH_STOPWORDS = {
+    "an", "at", "by", "do", "in", "is", "it", "my", "no", "of", "on",
+    "or", "so", "to", "up", "we", "the", "and", "for", "with", "this", "that"
+}
+
+def extract_search_tokens(query: str) -> List[str]:
+    """Extracts search tokens preserving short technical keywords (go, ui, s3, etc.)."""
+    raw_tokens = [t.lower().strip(",.;:!?()[]{}'\"") for t in query.split()]
+    tokens = []
+    for t in raw_tokens:
+        if not t:
+            continue
+        if len(t) > 2 and t not in ENGLISH_STOPWORDS:
+            tokens.append(t)
+        elif t in DEVELOPER_SHORT_TOKENS:
+            tokens.append(t)
+    return tokens or [query.lower().strip()]
+
+def bm25_tf(hits: int, k1: float = 1.2) -> float:
+    """Calculates saturated term frequency to prevent large error dumps from dominating scores."""
+    if hits <= 0:
+        return 0.0
+    return (hits * (k1 + 1.0)) / (hits + k1)
 
 def parse_iso_date(date_str: str) -> Optional[datetime]:
     """Parses various date/timestamp formats into a timezone-aware UTC datetime."""
     if not date_str or date_str == "Unknown":
         return None
     clean = date_str.strip()
-    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
-        try:
-            dt = datetime.strptime(clean[:19], fmt[:len(clean[:19])])
-            return dt.replace(tzinfo=timezone.utc)
-        except Exception:
-            continue
-    m = re.search(r'(\d{4})-(\d{2})-(\d{2})', clean)
+    try:
+        clean_iso = clean.replace('Z', '+00:00')
+        dt = datetime.fromisoformat(clean_iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        pass
+
+    m = re.search(r'(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2}))?', clean)
     if m:
         try:
-            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
+            year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            hour = int(m.group(4)) if m.group(4) else 0
+            minute = int(m.group(5)) if m.group(5) else 0
+            second = int(m.group(6)) if m.group(6) else 0
+            return datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
         except Exception:
             pass
     return None
@@ -56,97 +95,136 @@ def compute_recency_multiplier(session_dt: Optional[datetime], now_dt: Optional[
     return max(0.2, min(2.5, multiplier))
 
 def get_cached_graph(vault_dir: Path) -> Optional[Dict[str, Any]]:
-    """Loads and caches graph.json in memory for rapid repeated graph queries."""
-    global _GRAPH_CACHE
-    if _GRAPH_CACHE is not None:
-        return _GRAPH_CACHE
+    """Loads and caches graph.json in memory with mtime invalidation for rapid repeated queries."""
+    global _GRAPH_CACHE, _GRAPH_CACHE_MTIME
     graph_path = vault_dir / "graphify-out" / "graph.json"
+    if not graph_path.exists():
+        graph_path = vault_dir / "graph.json"
     if not graph_path.exists():
         return None
     try:
+        mtime = graph_path.stat().st_mtime
+        if _GRAPH_CACHE is not None and _GRAPH_CACHE_MTIME >= mtime:
+            return _GRAPH_CACHE
         with open(graph_path, "r", encoding="utf-8") as f:
             _GRAPH_CACHE = json.load(f)
+            _GRAPH_CACHE_MTIME = mtime
         return _GRAPH_CACHE
     except Exception:
         return None
 
-
-def search_vault(query: str, vault_dir: Path = None, limit: int = 5, recency_boost: bool = True) -> List[Dict[str, Any]]:
-    """Searches past sessions with section-weighted ranking and recency decay."""
-    if vault_dir is None:
-        vault_dir = get_default_vault_dir()
-
-    results = []
-    tokens = [t.lower() for t in query.split() if len(t) > 2]
-    if not tokens:
-        tokens = [query.lower()]
-
+def get_vault_cards(vault_dir: Path) -> List[Dict[str, Any]]:
+    """Loads and caches parsed Dev Cards in memory with mtime invalidation."""
+    global _CARDS_CACHE
+    cards = []
     for fpath in vault_dir.glob("conv_*.md"):
+        fstr = str(fpath.resolve())
         try:
-            content = fpath.read_text(encoding="utf-8", errors="ignore")
-            lower_content = content.lower()
-
-            # Fast preliminary filter
-            if not any(tok in lower_content for tok in tokens):
+            mtime = fpath.stat().st_mtime
+            if fstr in _CARDS_CACHE and _CARDS_CACHE[fstr]["mtime"] >= mtime:
+                cards.append(_CARDS_CACHE[fstr]["data"])
                 continue
 
-            # Extract sections for weighted scoring
+            content = fpath.read_text(encoding="utf-8", errors="ignore")
             title_match = re.search(r'^#\s+(.+)$', content, re.MULTILINE)
             title = title_match.group(1).strip() if title_match else fpath.stem
-            lower_title = title.lower()
 
             date_match = re.search(r'\*\*Date:\*\*\s*(.+)$', content, re.MULTILINE)
             date_val = date_match.group(1).strip() if date_match else "Unknown"
+            parsed_dt = parse_iso_date(date_val)
 
-            files_section = ""
             files_match = re.search(r'### Key Files & Modules Referenced\n(.*?)(?=\n###|\n---|\n##)', content, re.DOTALL)
-            if files_match:
-                files_section = files_match.group(1).lower()
+            files_text = files_match.group(1).strip() if files_match else ""
 
-            commands_section = ""
             commands_match = re.search(r'### Key Commands Executed\n(.*?)(?=\n###|\n---|\n##)', content, re.DOTALL)
-            if commands_match:
-                commands_section = commands_match.group(1).lower()
+            commands_text = commands_match.group(1).strip() if commands_match else ""
 
-            artifacts_section = ""
             artifacts_match = re.search(r'### Generated Media & Artifacts\n(.*?)(?=\n###|\n---|\n##)', content, re.DOTALL)
-            if artifacts_match:
-                artifacts_section = artifacts_match.group(1).lower()
+            artifacts_text = artifacts_match.group(1).strip() if artifacts_match else ""
 
-            # Weighted scoring: Title (10x), Files (5x), Commands (5x), Artifacts (5x), Body (1x)
-            base_score = 0.0
-            for tok in tokens:
-                title_hits = lower_title.count(tok)
-                files_hits = files_section.count(tok)
-                commands_hits = commands_section.count(tok)
-                artifacts_hits = artifacts_section.count(tok)
-                body_hits = lower_content.count(tok)
-                base_score += (10.0 * title_hits) + (5.0 * files_hits) + (5.0 * commands_hits) + (5.0 * artifacts_hits) + (1.0 * body_hits)
-
-            if base_score > 0:
-                final_score = base_score
-                if recency_boost:
-                    dt = parse_iso_date(date_val)
-                    mult = compute_recency_multiplier(dt)
-                    final_score = round(base_score * mult, 2)
-
-                # Extract clean excerpt around first token match
-                idx = min((lower_content.find(tok) for tok in tokens if tok in lower_content), default=0)
-                start = max(0, idx - 100)
-                end = min(len(content), idx + 300)
-                snippet = content[start:end].replace('\n', ' ')
-
-                results.append({
-                    "conversation_id": fpath.stem.replace("conv_", ""),
-                    "title": title,
-                    "date": date_val,
-                    "score": round(final_score, 2),
-                    "base_score": round(base_score, 2),
-                    "snippet": f"...{snippet}...",
-                    "file_path": str(fpath.resolve())
-                })
+            card_data = {
+                "fpath": fpath,
+                "id": fpath.stem.replace("conv_", ""),
+                "title": title,
+                "lower_title": title.lower(),
+                "date": date_val,
+                "parsed_dt": parsed_dt,
+                "content": content,
+                "lower_content": content.lower(),
+                "files_text": files_text,
+                "lower_files": files_text.lower(),
+                "commands_text": commands_text,
+                "lower_commands": commands_text.lower(),
+                "artifacts_text": artifacts_text,
+                "lower_artifacts": artifacts_text.lower(),
+            }
+            _CARDS_CACHE[fstr] = {"mtime": mtime, "data": card_data}
+            cards.append(card_data)
         except Exception:
             continue
+    return cards
+
+def search_vault(query: str, vault_dir: Path = None, limit: int = 5, recency_boost: bool = True) -> List[Dict[str, Any]]:
+    """Searches past sessions with section-weighted BM25-saturated ranking and recency decay."""
+    if vault_dir is None:
+        vault_dir = get_default_vault_dir()
+
+    # Fast path: SQLite FTS5
+    if (vault_dir / "vault.db").exists():
+        try:
+            from agent_vault.db import search_vault_fts
+            fts_res = search_vault_fts(query, vault_dir=vault_dir, limit=limit, recency_boost=recency_boost)
+            if fts_res:
+                return fts_res
+        except Exception:
+            pass
+
+    results = []
+    tokens = extract_search_tokens(query)
+
+    for card in get_vault_cards(vault_dir):
+        # Fast preliminary filter
+        if not any(tok in card["lower_content"] for tok in tokens):
+            continue
+
+        base_score = 0.0
+        for tok in tokens:
+            title_hits = card["lower_title"].count(tok)
+            files_hits = card["lower_files"].count(tok)
+            commands_hits = card["lower_commands"].count(tok)
+            artifacts_hits = card["lower_artifacts"].count(tok)
+            body_hits = card["lower_content"].count(tok)
+
+            # Section-weighted scoring with BM25 term frequency saturation
+            tok_score = (
+                (10.0 * bm25_tf(title_hits, k1=1.0))
+                + (5.0 * bm25_tf(files_hits, k1=1.2))
+                + (5.0 * bm25_tf(commands_hits, k1=1.2))
+                + (5.0 * bm25_tf(artifacts_hits, k1=1.2))
+                + (2.0 * bm25_tf(body_hits, k1=2.0))
+            )
+            base_score += tok_score
+
+        if base_score > 0:
+            final_score = base_score
+            if recency_boost:
+                mult = compute_recency_multiplier(card["parsed_dt"])
+                final_score = round(base_score * mult, 2)
+
+            idx = min((card["lower_content"].find(tok) for tok in tokens if tok in card["lower_content"]), default=0)
+            start = max(0, idx - 100)
+            end = min(len(card["content"]), idx + 300)
+            snippet = card["content"][start:end].replace('\n', ' ')
+
+            results.append({
+                "conversation_id": card["id"],
+                "title": card["title"],
+                "date": card["date"],
+                "score": round(final_score, 2),
+                "base_score": round(base_score, 2),
+                "snippet": f"...{snippet}...",
+                "file_path": str(card["fpath"].resolve())
+            })
 
     results.sort(key=lambda x: x["score"], reverse=True)
     return results[:limit]
@@ -240,58 +318,73 @@ def extract_card_section(content: str, section: str = "summary") -> str:
 
 
 def find_file_context(file_path: str, vault_dir: Path = None, limit: int = 5) -> str:
-    """Finds past conversations that referenced or modified a given file path."""
+    """Finds past conversations that referenced or modified a given file path with path-aware scoring."""
     if vault_dir is None:
         vault_dir = get_default_vault_dir()
 
-    clean_path = file_path.replace('\\', '/').strip('\"\'')
+    if (vault_dir / "vault.db").exists():
+        try:
+            from agent_vault.db import find_file_context_fts
+            res = find_file_context_fts(file_path, vault_dir=vault_dir, limit=limit)
+            if "No past agent sessions found" not in res:
+                return res
+        except Exception:
+            pass
+
+    clean_path = file_path.replace('\\', '/').strip('\"\'').lower()
     file_name = Path(clean_path).name.lower()
-    norm_path = clean_path.lower()
+    is_bare_name = ('/' not in clean_path)
 
     matches = []
-    for fpath in vault_dir.glob("conv_*.md"):
-        try:
-            content = fpath.read_text(encoding="utf-8", errors="ignore")
-            lower_content = content.lower()
+    for card in get_vault_cards(vault_dir):
+        path_in_files = clean_path in card["lower_files"]
+        name_in_files = file_name in card["lower_files"]
+        path_in_commands = clean_path in card["lower_commands"]
+        name_in_commands = file_name in card["lower_commands"]
+        path_in_content = clean_path in card["lower_content"]
+        name_in_content = file_name in card["lower_content"]
 
-            files_match = re.search(r'### Key Files & Modules Referenced\n(.*?)(?=\n###|\n---|\n##)', content, re.DOTALL)
-            in_key_files = False
-            if files_match and (file_name in files_match.group(1).lower() or norm_path in files_match.group(1).lower()):
-                in_key_files = True
-
-            commands_match = re.search(r'### Key Commands Executed\n(.*?)(?=\n###|\n---|\n##)', content, re.DOTALL)
-            in_commands = False
-            if commands_match and (file_name in commands_match.group(1).lower() or norm_path in commands_match.group(1).lower()):
-                in_commands = True
-
-            if in_key_files or in_commands or norm_path in lower_content or file_name in lower_content:
-                title_match = re.search(r'^#\s+(.+)$', content, re.MULTILINE)
-                title = title_match.group(1).strip() if title_match else fpath.stem
-
-                date_match = re.search(r'\*\*Date:\*\*\s*(.+)$', content, re.MULTILINE)
-                date_val = date_match.group(1).strip() if date_match else "Unknown"
-
-                commits = []
-                if commands_match:
-                    for line in commands_match.group(1).splitlines():
-                        if "commit" in line.lower() or file_name in line.lower():
-                            commits.append(line.strip('- `').strip('`'))
-
-                t1_match = re.search(r'## Turn 1\s*\([^)]*\)\s*\n### User Request\n(.*?)(?=\n### Solution|\n## Turn|\n---|\Z)', content, re.DOTALL)
-                prompt_snippet = t1_match.group(1).strip()[:200] if t1_match else "Session discussion"
-
-                score = (10 if in_key_files else 0) + (5 if in_commands else 0) + (1 if file_name in lower_content else 0)
-
-                matches.append({
-                    "date": date_val,
-                    "id": fpath.stem.replace("conv_", ""),
-                    "title": title,
-                    "prompt": prompt_snippet,
-                    "commits": commits[:3],
-                    "score": score
-                })
-        except Exception:
+        if not (path_in_files or name_in_files or path_in_commands or path_in_content):
             continue
+
+        score = 0
+        if path_in_files:
+            score += 25
+        elif is_bare_name and name_in_files:
+            score += 10
+        elif name_in_files:
+            score += 2
+
+        if path_in_commands:
+            score += 15
+        elif is_bare_name and name_in_commands:
+            score += 5
+
+        if path_in_content:
+            score += 5
+        elif is_bare_name and name_in_content:
+            score += 1
+
+        if score <= 0:
+            continue
+
+        commits = []
+        if card["commands_text"]:
+            for line in card["commands_text"].splitlines():
+                if "commit" in line.lower() or file_name in line.lower():
+                    commits.append(line.strip('- `').strip('`'))
+
+        t1_match = re.search(r'## Turn 1\s*\([^)]*\)\s*\n### User Request\n(.*?)(?=\n### Solution|\n## Turn|\n---|\Z)', card["content"], re.DOTALL)
+        prompt_snippet = t1_match.group(1).strip()[:200] if t1_match else "Session discussion"
+
+        matches.append({
+            "date": card["date"],
+            "id": card["id"],
+            "title": card["title"],
+            "prompt": prompt_snippet,
+            "commits": commits[:3],
+            "score": score
+        })
 
     if not matches:
         return f"No past agent sessions found referencing file: '{file_path}'"
@@ -316,42 +409,35 @@ def find_commits(query: str, vault_dir: Path = None, limit: int = 5) -> str:
     if vault_dir is None:
         vault_dir = get_default_vault_dir()
 
-    tokens = [t.lower() for t in query.split() if len(t) > 2]
-    if not tokens:
-        tokens = [query.lower()]
-
-    matches = []
-    for fpath in vault_dir.glob("conv_*.md"):
+    if (vault_dir / "vault.db").exists():
         try:
-            content = fpath.read_text(encoding="utf-8", errors="ignore")
-            commands_match = re.search(r'### Key Commands Executed\n(.*?)(?=\n###|\n---|\n##)', content, re.DOTALL)
-            if not commands_match:
-                continue
-
-            commands_text = commands_match.group(1)
-            lower_commands = commands_text.lower()
-
-            if any(tok in lower_commands for tok in tokens):
-                title_match = re.search(r'^#\s+(.+)$', content, re.MULTILINE)
-                title = title_match.group(1).strip() if title_match else fpath.stem
-                date_match = re.search(r'\*\*Date:\*\*\s*(.+)$', content, re.MULTILINE)
-                date_val = date_match.group(1).strip() if date_match else "Unknown"
-
-                matching_commits = []
-                for line in commands_text.splitlines():
-                    cleaned = line.strip('- `').strip('`')
-                    if any(tok in cleaned.lower() for tok in tokens):
-                        matching_commits.append(cleaned)
-
-                if matching_commits:
-                    matches.append({
-                        "date": date_val,
-                        "id": fpath.stem.replace("conv_", ""),
-                        "title": title,
-                        "commits": matching_commits
-                    })
+            from agent_vault.db import find_commits_fts
+            res = find_commits_fts(query, vault_dir=vault_dir, limit=limit)
+            if "No past commits found" not in res:
+                return res
         except Exception:
+            pass
+
+    tokens = extract_search_tokens(query)
+    matches = []
+    for card in get_vault_cards(vault_dir):
+        if not card["commands_text"]:
             continue
+
+        if any(tok in card["lower_commands"] for tok in tokens):
+            matching_commits = []
+            for line in card["commands_text"].splitlines():
+                cleaned = line.strip('- `').strip('`')
+                if any(tok in cleaned.lower() for tok in tokens):
+                    matching_commits.append(cleaned)
+
+            if matching_commits:
+                matches.append({
+                    "date": card["date"],
+                    "id": card["id"],
+                    "title": card["title"],
+                    "commits": matching_commits
+                })
 
     if not matches:
         return f"No past commits found matching: '{query}'"
@@ -372,41 +458,35 @@ def find_artifacts(query: str, vault_dir: Path = None, limit: int = 5) -> str:
     if vault_dir is None:
         vault_dir = get_default_vault_dir()
 
-    tokens = [t.lower() for t in query.split() if len(t) > 2]
-    if not tokens:
-        tokens = [query.lower()]
-
-    matches = []
-    for fpath in vault_dir.glob("conv_*.md"):
+    if (vault_dir / "vault.db").exists():
         try:
-            content = fpath.read_text(encoding="utf-8", errors="ignore")
-            artifacts_match = re.search(r'### Generated Media & Artifacts\n(.*?)(?=\n###|\n---|\n##)', content, re.DOTALL)
-            if not artifacts_match:
-                continue
-
-            artifacts_text = artifacts_match.group(1)
-            lower_artifacts = artifacts_text.lower()
-
-            title_match = re.search(r'^#\s+(.+)$', content, re.MULTILINE)
-            title = title_match.group(1).strip() if title_match else fpath.stem
-            date_match = re.search(r'\*\*Date:\*\*\s*(.+)$', content, re.MULTILINE)
-            date_val = date_match.group(1).strip() if date_match else "Unknown"
-
-            matching_artifacts = []
-            for line in artifacts_text.splitlines():
-                cleaned = line.strip('- `').strip('`')
-                if any(tok in cleaned.lower() for tok in tokens) or any(tok in title.lower() for tok in tokens):
-                    matching_artifacts.append(cleaned)
-
-            if matching_artifacts:
-                matches.append({
-                    "date": date_val,
-                    "id": fpath.stem.replace("conv_", ""),
-                    "title": title,
-                    "artifacts": matching_artifacts
-                })
+            from agent_vault.db import find_artifacts_fts
+            res = find_artifacts_fts(query, vault_dir=vault_dir, limit=limit)
+            if "No past media or artifacts found" not in res:
+                return res
         except Exception:
+            pass
+
+    tokens = extract_search_tokens(query)
+    matches = []
+    for card in get_vault_cards(vault_dir):
+        if not card["artifacts_text"]:
             continue
+
+        matching_artifacts = []
+        for line in card["artifacts_text"].splitlines():
+            cleaned = line.strip('- `').strip('`')
+            # Match tokens against artifact line or title if artifact is media
+            if any(tok in cleaned.lower() for tok in tokens) or (any(tok in card["lower_title"] for tok in tokens) and any(ext in cleaned.lower() for ext in ('.png', '.jpg', '.webp', '.svg', '.pdf'))):
+                matching_artifacts.append(cleaned)
+
+        if matching_artifacts:
+            matches.append({
+                "date": card["date"],
+                "id": card["id"],
+                "title": card["title"],
+                "artifacts": matching_artifacts
+            })
 
     if not matches:
         return f"No past media or artifacts found matching: '{query}'"
@@ -423,13 +503,46 @@ def find_artifacts(query: str, vault_dir: Path = None, limit: int = 5) -> str:
 
 
 def run_vault_lookup(query: str, vault_dir: Path = None, limit: int = 3) -> str:
-    """Unified one-stop lookup across solutions, commits, and media/artifacts to eliminate agent query fatigue."""
+    """Unified one-stop lookup across solutions, commits, and media/artifacts using cached memory or SQLite FTS5."""
     if vault_dir is None:
         vault_dir = get_default_vault_dir()
+
+    if (vault_dir / "vault.db").exists():
+        try:
+            from agent_vault.db import run_vault_lookup_fts
+            return run_vault_lookup_fts(query, vault_dir=vault_dir, limit=limit)
+        except Exception:
+            pass
 
     solutions = search_vault(query, vault_dir=vault_dir, limit=limit, recency_boost=True)
     commits_text = find_commits(query, vault_dir=vault_dir, limit=limit)
     artifacts_text = find_artifacts(query, vault_dir=vault_dir, limit=limit)
+
+    out = [f"# Unified Vault Lookup for `{query}`\n"]
+
+    out.append("### 1. Top Past Solutions")
+    if solutions:
+        for s in solutions:
+            out.append(f"- **[{s['date'][:10]}] {s['title']}** (`{s['conversation_id'][:8]}`) [Score: {s['score']}]")
+            out.append(f"  *Snippet:* {s['snippet']}")
+    else:
+        out.append("- *No direct solution matches found.*")
+    out.append("")
+
+    out.append("### 2. Relevant Commits & Commands")
+    if "No past commits found" not in commits_text:
+        out.append(commits_text)
+    else:
+        out.append("- *No direct commit matches found.*")
+    out.append("")
+
+    out.append("### 3. Relevant Media & Artifacts")
+    if "No past media or artifacts found" not in artifacts_text:
+        out.append(artifacts_text)
+    else:
+        out.append("- *No direct media or artifact matches found.*")
+
+    return "\n".join(out)
 
     out = [f"# Unified Vault Lookup for `{query}`\n"]
 
@@ -534,13 +647,13 @@ def query_graph(query: str, mode: str = "neighbors", vault_dir: Path = None, lim
         out.append(f"### [{ftype.upper()}] {lbl} ({comm})")
 
         connected = []
-        for l in links:
-            if l.get("source") == nid:
-                target_lbl = node_labels.get(l.get("target"), l.get("target"))
-                connected.append(f"--[{l.get('relation', 'connected_to')}]--> `{target_lbl}`")
-            elif l.get("target") == nid:
-                src_lbl = node_labels.get(l.get("source"), l.get("source"))
-                connected.append(f"<--[{l.get('relation', 'connected_to')}]-- `{src_lbl}`")
+        for link in links:
+            if link.get("source") == nid:
+                target_lbl = node_labels.get(link.get("target"), link.get("target"))
+                connected.append(f"--[{link.get('relation', 'connected_to')}]--> `{target_lbl}`")
+            elif link.get("target") == nid:
+                src_lbl = node_labels.get(link.get("source"), link.get("source"))
+                connected.append(f"<--[{link.get('relation', 'connected_to')}]-- `{src_lbl}`")
 
         if connected:
             for edge_str in connected[:10]:
@@ -588,7 +701,9 @@ def create_mcp_server():
         clean_id = conversation_id.replace("conv_", "").strip().lower()
         fpath = vault_dir / f"conv_{clean_id}.md"
         if not fpath.exists():
-            matches = [f for f in vault_dir.glob("conv_*.md") if clean_id in f.stem.lower()]
+            matches = [f for f in vault_dir.glob("conv_*.md") if f.stem.lower().startswith(f"conv_{clean_id}")]
+            if not matches:
+                matches = [f for f in vault_dir.glob("conv_*.md") if clean_id in f.stem.lower()]
             if matches:
                 fpath = matches[0]
             else:
@@ -623,8 +738,6 @@ def create_mcp_server():
 
     return mcp
 
-
-import sys
 
 def run_mcp_server():
     """Runs standard input/output MCP server for AI agents."""

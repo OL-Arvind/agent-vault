@@ -4,8 +4,9 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![Architecture: 100% Local](https://img.shields.io/badge/privacy-100%25%20local-success.svg)]()
-[![Supports: Antigravity](https://img.shields.io/badge/agents-Google%20Antigravity-orange.svg)]()
+[![CI](https://github.com/OL-Arvind/agent-vault/actions/workflows/ci.yml/badge.svg)](https://github.com/OL-Arvind/agent-vault/actions/workflows/ci.yml)
+[![Search: SQLite FTS5](https://img.shields.io/badge/search-SQLite%20FTS5-brightgreen.svg)]()
+[![Supports: Antigravity & Claude Code](https://img.shields.io/badge/agents-Antigravity%20%7C%20Claude%20Code-purple.svg)]()
 [![Platform: Win | macOS | Linux](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)]()
 [![M8ven Score](https://m8ven.ai/badge/mcp/ol-arvind-agent-vault-1761lj?v=4d4f72f612c976be4c50c81c6ab240ba)](https://m8ven.ai/mcp/ol-arvind-agent-vault-1761lj?s=readme)
 
@@ -38,44 +39,53 @@ Developers pair with AI coding agents every single day. Over weeks and months of
 
 ## 💡 The Solution
 
-**Agent-Vault** is an open-source, 100% local CLI tool that:
-1. **Safely Scans:** Discovers and reads your local agent sessions in strictly read-only mode (never modifies or deletes original chat logs).
-2. **Normalizes:** Strips terminal noise, compiler dumps, and JSON escapes into clean, structured **Markdown Dev Cards**.
-3. **GraphRAG & Community Detection:** Discovers relationships across all your projects and compiles an interactive 2D/3D knowledge graph via Graphify.
-4. **Connects Back to Agents:** Exposes a native Model Context Protocol (MCP) server so your agents can automatically recall past solutions when you're coding.
+**Agent-Vault** is an open-source, local-first CLI and MCP server that:
+1. **Safely Scans:** Discovers and reads your local agent sessions in strictly read-only mode (supports Google Antigravity & Claude Code; never modifies or deletes original chat logs).
+2. **Redacts Secrets:** Automatically scrubs API keys, tokens, and credentials (OpenAI, Google, GitHub, AWS, Bearer, private RSA keys) before indexing.
+3. **Normalizes:** Strips terminal noise, compiler dumps, and JSON escapes into clean, structured **Markdown Dev Cards**.
+4. **SQLite FTS5 Search Engine:** Builds a high-speed Porter-stemmed virtual table index (`vault.db`) delivering sub-millisecond keyword and file search.
+5. **GraphRAG & Community Detection:** Discovers relationships across all your projects and compiles an interactive 2D/3D knowledge graph via Graphify.
+6. **Connects Back to Agents:** Exposes a native Model Context Protocol (MCP) server so your agents can automatically recall past solutions when you're coding.
 
 ```
                        ┌─────────────────────────┐
                        │  Raw Agent Session Logs │
-                       │ (~/.gemini/antigravity) │
+                       │ (Antigravity / Claude)  │
                        └────────────┬────────────┘
                                     │ (Read-Only)
                                     ▼
                        ┌─────────────────────────┐
-                       │   Agent-Vault Extractor │
+                       │  Extractor & Redactor   │
+                       │ (Secret Masking sk-, etc│
                        └────────────┬────────────┘
                                     │
                                     ▼
-               ┌───────────────────────────────────────────┐
-               │    Clean Markdown Dev Cards & Index       │
-               │   (Problem -> Solution -> Files Touched)  │
-               └────────────┬─────────────────┬────────────┘
-                            │                 │
-                            ▼                 ▼
-             ┌─────────────────────┐   ┌─────────────────────┐
-             │ Interactive 3D/2D   │   │  Local MCP Server   │
-             │ Knowledge Graph     │   │ (Antigravity/Cursor/│
-             │ (graph.html)        │   │  Claude Integration)│
-             └─────────────────────┘   └─────────────────────┘
+                ┌───────────────────────────────────────────┐
+                │    Clean Markdown Dev Cards & Index       │
+                │   (Problem -> Solution -> Files Touched)  │
+                └───────┬───────────────────┬───────────────┘
+                        │                   │
+                        ▼                   ▼
+         ┌─────────────────────────┐ ┌─────────────────────┐
+         │ SQLite FTS5 Index Engine│ │ Interactive 3D/2D   │
+         │ (vault.db - Sub-ms FTS) │ │ Knowledge Graph     │
+         └──────────────┬──────────┘ └─────────────────────┘
+                        │
+                        ▼
+         ┌─────────────────────────┐
+         │    Local MCP Server     │
+         │ (Antigravity/Cursor/    │
+         │  Claude Integration)    │
+         └─────────────────────────┘
 ```
 
 ---
 
-## 🎯 Real-World Use Cases (Known & Potential)
+## 🎯 Real-World Use Cases
 
-Agent-Vault bridges the gap between raw, ephemeral coding agent logs and long-term engineering memory. Below are **battle-tested use cases** proven in real-world production environments alongside **potential frontiers** enabled by this architecture.
+Agent-Vault bridges the gap between raw, ephemeral coding agent logs and long-term engineering memory. Below are core developer problems solved by Agent-Vault alongside emerging workflows enabled by its architecture:
 
-### 🛡️ Battle-Tested Use Cases (Proven in Production)
+### 🛡️ Core Developer Use Cases
 
 #### 1. The "Git-Forgot" Asset & Media Rescue
 * **The Failure Mode:** An AI coding agent generates approved brand imagery, diagrams, or mockups in its scratch space and edits code to reference them, but forgets to run `git add` on the binary files before committing. In a later session, another agent cleans up the code references. The images exist nowhere in `git log`, `git checkout`, or commit history.
@@ -170,6 +180,8 @@ Agent-Vault requires at least one supported AI agent surface with past conversat
   * **CLI Harness:** `~/.gemini/antigravity-cli/brain`
   * **IDE Extension:** `~/.gemini/antigravity-ide/brain`
   *(On Windows, `~` corresponds to `C:\Users\<YourUsername>`)*
+* **Claude Code (Anthropic):**
+  * **Project Transcripts:** `~/.claude/projects/*/*.jsonl`
 * *(Optional)* If your agent sessions are in a non-standard directory, you can set the `ANTIGRAVITY_BRAIN_DIR` environment variable.
 
 ### 6. Hardware & Web Browser
@@ -369,8 +381,10 @@ agent-vault ask "Explain my database migration strategy" --provider ollama --mod
 
 ## 🔒 Privacy & Data Integrity Guarantees
 
-* **100% Offline & Private:** Agent-Vault runs completely on your local machine. No session data, prompts, or code snippets are ever transmitted to any cloud or third-party server.
-* **Strictly Read-Only on Agent Logs:** Agent-Vault opens original `.gemini` and agent session files strictly in read-only mode (`r`). Your original chat databases, logs, and IDE sessions are completely untouched.
+* **Local-First Core:** Core session extraction, SQLite FTS5 index searches (`vault.db`), Graphify knowledge graph generation, and MCP server all run 100% locally on your machine with zero external network requests.
+* **Automated Secret & Credential Redaction:** Scans automatically scrub OpenAI keys (`sk-`), Google API keys (`AIza`), GitHub tokens (`ghp_`, `github_pat_`), AWS credentials (`AKIA`), Slack tokens, Bearer tokens, and private RSA keys before writing dev cards or indexing.
+* **Strictly Read-Only on Agent Logs:** Agent-Vault opens original `.gemini`, `.claude`, and agent session files strictly in read-only mode (`r`). Your original chat databases, logs, and IDE sessions are never modified or deleted.
+* **Optional Cloud Terminal AI:** If you choose to use the terminal synthesis command `agent-vault ask`, it connects only to the AI provider you explicitly configure (`gemini`, `groq`, `openai`, `anthropic`), or runs 100% locally and offline via Ollama.
 * **Deterministic Storage:** Extracted files are saved as standard Markdown files (`~/knowledge_vault/conv_<id>.md`), ensuring you can view, edit, or back them up using Obsidian, VS Code, or Git.
 
 ---
@@ -398,12 +412,14 @@ export ANTIGRAVITY_BRAIN_DIR="/custom/path/.gemini/antigravity/brain"
 ## 🗺️ Roadmap
 
 - [x] Google Antigravity Desktop, CLI, and IDE support
+- [x] Claude Code session log support (`~/.claude/projects/*/*.jsonl`)
+- [x] High-performance SQLite FTS5 search engine (`vault.db` with sub-ms lookups)
+- [x] Automated secret & API credential redaction
 - [x] Zero-token local extraction & normalizer
 - [x] Graphify knowledge graph & community detection integration
 - [x] Standalone interactive HTML visualizer (`graph.html`)
 - [x] Fast MCP stdio server integration
 - [ ] Cursor chat database (`state.vscdb`) support
-- [ ] Claude Code session log support
 - [ ] Aider chat history support
 - [ ] Export to Obsidian canvas graphs
 

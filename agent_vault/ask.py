@@ -1,10 +1,9 @@
 import os
-import sys
 import json
 import urllib.request
 import urllib.error
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple
 
 from agent_vault.mcp_server import search_vault
 from agent_vault.config import get_default_vault_dir
@@ -28,7 +27,7 @@ def detect_provider() -> Tuple[Optional[str], Optional[str], Optional[str]]:
     # 1. Google Gemini
     if os.environ.get("GEMINI_API_KEY"):
         return "gemini", os.environ["GEMINI_API_KEY"], "gemini-2.0-flash"
-    
+
     # 2. Groq (Free & Ultra Fast)
     if os.environ.get("GROQ_API_KEY"):
         return "groq", os.environ["GROQ_API_KEY"], "llama-3.3-70b-versatile"

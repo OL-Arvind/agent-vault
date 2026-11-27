@@ -3,20 +3,52 @@ import re
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 
-from agent_vault.extractors.base import BaseExtractor
+from agent_vault.extractors.base import BaseExtractor, redact_secrets
 from agent_vault.config import discover_antigravity_sources
 
 MEDIA_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.svg', '.gif', '.ico', '.pdf', '.mp4', '.webm'}
-DOC_EXTENSIONS = {'.html', '.csv', '.xlsx', '.docx', '.pptx', '.json', '.txt'}
+DOC_EXTENSIONS = {'.csv', '.xlsx', '.docx', '.pptx'}
+EXCLUDED_ARTIFACT_NAMES = {
+    'package.json', 'package-lock.json', 'tsconfig.json', 'settings.json',
+    'launch.json', 'requirements.txt', 'cargo.toml', 'cargo.lock',
+    'pyproject.toml', 'uv.lock', 'yarn.lock', 'pnpm-lock.yaml',
+    '.env', '.gitignore', '.eslintrc', '.prettierrc'
+}
+
+def is_valid_artifact_path(path_str: str) -> bool:
+    """Strictly filters out internal logs, engine metadata, and code configs from artifacts."""
+    if not path_str:
+        return False
+    norm = normalize_path(path_str).lower()
+
+    # Exclude internal engine files, metadata sidecars, and logs
+    if '.system_generated' in norm or '.metadata.json' in norm:
+        return False
+    if norm.endswith('.log') or norm.endswith('.tmp') or norm.endswith('.lock'):
+        return False
+
+    p = Path(norm)
+    fname = p.name.lower()
+    if fname in EXCLUDED_ARTIFACT_NAMES or fname.startswith('.'):
+        return False
+
+    ext = p.suffix.lower()
+    if ext in MEDIA_EXTENSIONS or ext in DOC_EXTENSIONS:
+        return True
+
+    # Dedicated artifact or scratch directory outputs (excluding source code)
+    if any(d in norm for d in ('/scratch/', '/artifacts/', '/uploads/', '/references/')):
+        if ext not in {'.py', '.ts', '.js', '.json', '.sh', '.ps1'}:
+            return True
+
+    return False
 
 def get_file_type_badge(path_str: str) -> str:
     ext = Path(path_str).suffix.lower()
     if ext in MEDIA_EXTENSIONS:
         return "[media]"
-    elif ext in DOC_EXTENSIONS:
+    elif ext in DOC_EXTENSIONS or ext == '.pdf':
         return "[document]"
-    elif ext in {'.py', '.sh', '.ts', '.js', '.sql', '.ps1'}:
-        return "[script]"
     return "[artifact]"
 
 def normalize_path(p_str: str) -> str:
@@ -27,19 +59,19 @@ def clean_user_prompt(raw_text: str) -> str:
         return ""
     req_match = re.search(r'<USER_REQUEST>(.*?)</USER_REQUEST>', raw_text, re.DOTALL)
     text = req_match.group(1).strip() if req_match else raw_text.strip()
-    
+
     text = re.sub(r'<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>', '', text, flags=re.DOTALL)
     text = re.sub(r'<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>', '', text, flags=re.DOTALL)
     text = re.sub(r'<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>', '', text, flags=re.DOTALL)
-    return text.strip()
+    return redact_secrets(text.strip())
 
 def format_turn_response(responses: List[str]) -> str:
     if not responses:
         return "*No textual response recorded.*"
     substantive = [r for r in responses if len(r) > 100 or '```' in r]
     if substantive:
-        return "\n\n".join(substantive)
-    return "\n\n".join(responses)
+        return redact_secrets("\n\n".join(substantive))
+    return redact_secrets("\n\n".join(responses))
 
 class AntigravityExtractor(BaseExtractor):
     """Extractor for Google Antigravity Desktop & CLI session transcripts."""
@@ -76,13 +108,13 @@ class AntigravityExtractor(BaseExtractor):
         # 1. Discover session-local files/artifacts
         try:
             for item in session_dir.iterdir():
-                if item.name.startswith('.'):
+                if item.name.startswith('.') or item.name.endswith('.metadata.json'):
                     continue
-                if item.is_file():
+                if item.is_file() and is_valid_artifact_path(str(item)):
                     all_artifacts.add(str(item.resolve()))
                 elif item.is_dir() and item.name in ('scratch', 'artifacts', 'references', 'uploads'):
                     for sub_item in item.iterdir():
-                        if sub_item.is_file() and not sub_item.name.startswith('.'):
+                        if sub_item.is_file() and is_valid_artifact_path(str(sub_item)):
                             all_artifacts.add(str(sub_item.resolve()))
         except Exception:
             pass
@@ -140,13 +172,12 @@ class AntigravityExtractor(BaseExtractor):
                                     if val and len(val) < 250 and not val.startswith('tmp'):
                                         if '.system_generated' not in val.lower():
                                             all_files_touched.add(val)
-                                            ext = Path(val).suffix.lower()
-                                            if ext in MEDIA_EXTENSIONS or ext in DOC_EXTENSIONS or 'scratch' in val.lower() or ('brain' in val.lower() and '.system_generated' not in val.lower()):
+                                            if is_valid_artifact_path(val):
                                                 all_artifacts.add(val)
                             if tc_name == 'run_command' and 'CommandLine' in args:
                                 cmd = str(args['CommandLine']).strip('\"\'')
                                 if cmd and len(cmd) < 200:
-                                    all_commands_run.add(cmd)
+                                    all_commands_run.add(redact_secrets(cmd))
 
             if current_turn:
                 turns.append(current_turn)

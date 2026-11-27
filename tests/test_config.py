@@ -1,5 +1,5 @@
 from pathlib import Path
-from agent_vault.config import get_home_dir, get_default_vault_dir, discover_antigravity_sources, DEFAULT_CONCEPTS
+from agent_vault.config import get_home_dir, get_default_vault_dir, DEFAULT_CONCEPTS
 
 def test_config_paths():
     home = get_home_dir()

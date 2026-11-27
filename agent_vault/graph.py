@@ -115,7 +115,7 @@ def extract_nodes_and_edges(vault_dir: Path, concepts: List[str] = None) -> Dict
             for badge, raw_art in art_matches:
                 norm_art = raw_art.replace('\\', '/').strip()
                 art_name = Path(norm_art).name
-                if not art_name or len(art_name) < 2:
+                if not art_name or len(art_name) < 2 or art_name.lower().endswith('.metadata.json') or art_name.lower() in ('package.json', 'tsconfig.json'):
                     continue
                 art_node_id = f"artifact_{slugify(norm_art)}"
                 if art_node_id not in nodes:
@@ -155,14 +155,14 @@ def find_graphify_executable() -> Path | None:
     cmd = shutil.which("graphify")
     if cmd:
         return Path(cmd)
-    
+
     # 2. Same environment as running python interpreter
     bin_name = "graphify.exe" if sys.platform == "win32" else "graphify"
     py_dir = Path(sys.executable).parent
     env_candidate = py_dir / bin_name
     if env_candidate.exists():
         return env_candidate
-    
+
     for sub in ["Scripts", "bin"]:
         sub_candidate = py_dir / sub / bin_name
         if sub_candidate.exists():
@@ -183,7 +183,7 @@ def find_graphify_executable() -> Path | None:
     for c in candidates:
         if c.exists():
             return c
-        
+
     return None
 
 def export_html(vault_dir: Path, out_dir: Path) -> bool:
@@ -191,7 +191,7 @@ def export_html(vault_dir: Path, out_dir: Path) -> bool:
     graphify_bin = find_graphify_executable()
     if not graphify_bin:
         return False
-    
+
     try:
         subprocess.run([str(graphify_bin), "export", "html"], cwd=str(vault_dir), capture_output=True, text=True)
         return (out_dir / "graph.html").exists()
@@ -241,7 +241,7 @@ def build_knowledge_graph(vault_dir: Path, out_dir: Path = None) -> Dict[str, An
         detection = {"total_files": len(nodes), "total_words": 0, "files": {}}
         report = generate(G, communities, cohesion, labels, gods, surprises, detection, tokens, str(vault_dir), suggested_questions=questions)
         (out_dir / "GRAPH_REPORT.md").write_text(report, encoding="utf-8")
-        to_json(G, communities, str(out_dir / "graph.json"), community_labels=labels)
+        to_json(G, communities, str(out_dir / "graph.json"), community_labels=labels, force=True)
 
         # Export HTML via Graphify
         export_html(vault_dir, out_dir)
@@ -260,7 +260,7 @@ def build_knowledge_graph(vault_dir: Path, out_dir: Path = None) -> Dict[str, An
             "links": edges
         }
         (out_dir / "graph.json").write_text(json.dumps(graph_json, indent=2), encoding="utf-8")
-        
+
         # Export HTML via Graphify CLI
         exported = export_html(vault_dir, out_dir)
 

@@ -1,4 +1,3 @@
-import pytest
 import asyncio
 import json
 from pathlib import Path
