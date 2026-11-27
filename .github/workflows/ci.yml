@@ -32,7 +32,7 @@ jobs:
         run: uv sync --all-extras
 
       - name: Lint with Ruff
-        run: uv run ruff check agent_vault tests
+        run: uv run --with ruff ruff check agent_vault tests
 
       - name: Run test suite
         run: uv run pytest -v
