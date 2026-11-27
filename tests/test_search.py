@@ -1,6 +1,6 @@
 import pytest
 from pathlib import Path
-from agent_vault.mcp_server import search_vault
+from agent_vault.mcp_server import search_vault, find_artifacts, run_vault_lookup
 
 def test_search_vault_empty(tmp_path: Path):
     results = search_vault("python", vault_dir=tmp_path)
@@ -43,3 +43,55 @@ def test_search_vault_limits_and_scoring(tmp_path: Path):
     assert len(res) == 3
     # Highest score should be session 9
     assert res[0]["conversation_id"] == "session_9"
+
+def test_search_vault_recency_boost(tmp_path: Path):
+    # Old session from 3 months ago with 5 occurrences
+    old_doc = tmp_path / "conv_old.md"
+    old_doc.write_text(
+        "# Old Auth Architecture\n\n**Date:** 2026-08-01\n\nauth auth auth auth auth\n",
+        encoding="utf-8"
+    )
+
+    # Fresh session from today with 2 occurrences
+    from datetime import datetime, timezone
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    recent_doc = tmp_path / "conv_recent.md"
+    recent_doc.write_text(
+        f"# Recent Auth Fix\n\n**Date:** {today_str}\n\nauth auth\n",
+        encoding="utf-8"
+    )
+
+    # With recency boost enabled, recent_doc should be boosted and outrank or compete strongly with old_doc
+    res_boosted = search_vault("auth", vault_dir=tmp_path, limit=2, recency_boost=True)
+    assert len(res_boosted) == 2
+    assert res_boosted[0]["conversation_id"] == "recent"
+
+    # With recency boost disabled, pure lexical count decides (old_doc with 5 hits wins)
+    res_raw = search_vault("auth", vault_dir=tmp_path, limit=2, recency_boost=False)
+    assert len(res_raw) == 2
+    assert res_raw[0]["conversation_id"] == "old"
+
+def test_find_artifacts_and_vault_lookup(tmp_path: Path):
+    doc = tmp_path / "conv_navid.md"
+    doc.write_text(
+        "# Navid Agency Redesign\n\n**Date:** 2026-11-20\n\n"
+        "### Key Files & Modules Referenced\n- `src/Hero.tsx`\n\n"
+        "### Generated Media & Artifacts\n"
+        "- `[media]` `public/assets/brand/starter-dawn-clouds.jpg`\n"
+        "- `[document]` `docs/audit_report.pdf`\n\n"
+        "### Key Commands Executed\n"
+        "- `git commit -m \"feat: add atmospheric clouds\"`\n\n"
+        "---\n## Turn 1\n### User Request\nAdd cloud images\n### Solution & Analysis\nAdded clouds.\n",
+        encoding="utf-8"
+    )
+
+    # Test find_artifacts
+    art_res = find_artifacts("clouds", vault_dir=tmp_path)
+    assert "starter-dawn-clouds.jpg" in art_res
+    assert "navid" in art_res
+
+    # Test vault_lookup
+    lookup_res = run_vault_lookup("clouds", vault_dir=tmp_path)
+    assert "Navid Agency Redesign" in lookup_res
+    assert "starter-dawn-clouds.jpg" in lookup_res
+    assert "feat: add atmospheric clouds" in lookup_res

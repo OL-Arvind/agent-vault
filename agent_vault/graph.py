@@ -108,6 +108,39 @@ def extract_nodes_and_edges(vault_dir: Path, concepts: List[str] = None) -> Dict
                     "weight": 0.85
                 })
 
+        # 4. Artifacts Referenced
+        artifacts_section = re.search(r'### Generated Media & Artifacts\n(.*?)(?=\n###|\n---|\n##)', content, re.DOTALL)
+        if artifacts_section:
+            art_matches = re.findall(r'-\s+`\[([^\]]+)\]`\s+`([^`]+)`', artifacts_section.group(1))
+            for badge, raw_art in art_matches:
+                norm_art = raw_art.replace('\\', '/').strip()
+                art_name = Path(norm_art).name
+                if not art_name or len(art_name) < 2:
+                    continue
+                art_node_id = f"artifact_{slugify(norm_art)}"
+                if art_node_id not in nodes:
+                    nodes[art_node_id] = {
+                        "id": art_node_id,
+                        "label": art_name,
+                        "file_type": "artifact",
+                        "source_file": norm_art,
+                        "source_location": None,
+                        "source_url": None,
+                        "captured_at": None,
+                        "author": None,
+                        "contributor": None
+                    }
+                edges.append({
+                    "source": conv_node_id,
+                    "target": art_node_id,
+                    "relation": "produced_artifact",
+                    "confidence": "EXTRACTED",
+                    "confidence_score": 1.0,
+                    "source_file": str(fpath.resolve()),
+                    "source_location": None,
+                    "weight": 1.0
+                })
+
     return {
         "nodes": list(nodes.values()),
         "edges": edges,
@@ -220,10 +253,11 @@ def build_knowledge_graph(vault_dir: Path, out_dir: Path = None) -> Dict[str, An
             "status": "success"
         }
     except ImportError:
-        # Save graph.json
+        # Save graph.json with dual parity (edges + links)
         graph_json = {
             "nodes": nodes,
-            "edges": edges
+            "edges": edges,
+            "links": edges
         }
         (out_dir / "graph.json").write_text(json.dumps(graph_json, indent=2), encoding="utf-8")
         

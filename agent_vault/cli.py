@@ -1,7 +1,10 @@
 import os
 import sys
 import webbrowser
+import re
+import time
 from pathlib import Path
+from typing import List, Dict, Any, Optional
 import click
 from rich.console import Console
 from rich.table import Table
@@ -10,7 +13,7 @@ from rich.panel import Panel
 from agent_vault.config import discover_antigravity_sources, get_default_vault_dir
 from agent_vault.extractors.antigravity import AntigravityExtractor
 from agent_vault.graph import build_knowledge_graph
-from agent_vault.mcp_server import search_vault, run_mcp_server
+from agent_vault.mcp_server import search_vault, find_artifacts, run_mcp_server
 from agent_vault import __version__
 
 if sys.platform == "win32":
@@ -55,53 +58,26 @@ def scan():
     console.print(table)
     console.print(f"[green][+] Found {total_sessions} active agent sessions ready to vault.[/green]")
 
-@main.command()
-@click.option("--output", "-o", type=click.Path(), default=None, help="Custom output directory for the vault.")
-def build(output):
-    """Normalize agent transcripts into Markdown dev cards and build the Knowledge Graph."""
-    vault_dir = Path(output) if output else get_default_vault_dir()
-    vault_dir.mkdir(parents=True, exist_ok=True)
-
-    console.print(Panel.fit(f"[bold green]Building Agent-Vault[/bold green]\nDestination: [cyan]{vault_dir}[/cyan]\nMode: [bold]Read-Only on source files[/bold]", border_style="green"))
-
-    extractor = AntigravityExtractor()
-    sessions = extractor.discover_sessions()
-
-    if not sessions:
-        console.print("[red]No sessions found to extract. Run 'agent-vault scan' first.[/red]")
-        return
-
-    console.print(f"[*] Processing {len(sessions)} sessions...")
-    seen = set()
-    processed = 0
+def rebuild_index_file(vault_dir: Path) -> List[Dict[str, Any]]:
+    """Compiles INDEX.md from all conv_*.md cards currently in vault_dir."""
     vault_index = []
-
-    with console.status("[bold green]Extracting and cleaning session transcripts...") as status:
-        for label, session_dir in sessions:
-            conv_id = session_dir.name
-            if conv_id in seen:
-                continue
-
-            parsed = extractor.parse_session(session_dir)
-            if not parsed or not parsed["turns"]:
-                continue
-
-            md_content = extractor.render_markdown(conv_id, label, parsed)
-            out_file = vault_dir / f"conv_{conv_id}.md"
-            out_file.write_text(md_content, encoding="utf-8")
-
-            seen.add(conv_id)
-            processed += 1
-            first_ts = parsed["turns"][0]["timestamp"] if parsed["turns"] else ""
+    for fpath in vault_dir.glob("conv_*.md"):
+        try:
+            content = fpath.read_text(encoding="utf-8", errors="ignore")
+            title_match = re.search(r'^#\s+(.+)$', content, re.MULTILINE)
+            date_match = re.search(r'\*\*Date:\*\*\s*(.+)$', content, re.MULTILINE)
+            turns_count = len(re.findall(r'^## Turn \d+', content, re.MULTILINE))
+            conv_id = fpath.stem.replace("conv_", "")
             vault_index.append({
                 "id": conv_id,
-                "title": parsed["title"],
-                "date": first_ts,
-                "file": f"conv_{conv_id}.md",
-                "turns": len(parsed["turns"])
+                "title": title_match.group(1).strip() if title_match else conv_id,
+                "date": date_match.group(1).strip() if date_match else "",
+                "file": fpath.name,
+                "turns": turns_count or 1
             })
+        except Exception:
+            continue
 
-    # Master INDEX.md
     vault_index.sort(key=lambda x: x["date"], reverse=True)
     index_md = [
         "# Antigravity Knowledge Vault Index",
@@ -117,7 +93,61 @@ def build(output):
         index_md.append(f"| {item['date'][:10]} | {clean_title} | {item['turns']} | `{cid_short}` | [{item['file']}](./{item['file']}) |")
 
     (vault_dir / "INDEX.md").write_text("\n".join(index_md), encoding="utf-8")
-    console.print(f"[green][+] Extracted {processed} conversation cards + INDEX.md[/green]")
+    return vault_index
+
+@main.command()
+@click.option("--output", "-o", type=click.Path(), default=None, help="Custom output directory for the vault.")
+@click.option("--force", "-f", is_flag=True, help="Force full rebuild of all conversation cards.")
+def build(output, force):
+    """Normalize agent transcripts into Markdown dev cards and build the Knowledge Graph."""
+    vault_dir = Path(output) if output else get_default_vault_dir()
+    vault_dir.mkdir(parents=True, exist_ok=True)
+
+    mode_label = "Full Rebuild" if force else "Incremental Sync"
+    console.print(Panel.fit(f"[bold green]Building Agent-Vault[/bold green]\nDestination: [cyan]{vault_dir}[/cyan]\nMode: [bold]{mode_label} (Read-Only on source files)[/bold]", border_style="green"))
+
+    extractor = AntigravityExtractor()
+    sessions = extractor.discover_sessions()
+
+    if not sessions:
+        console.print("[red]No sessions found to extract. Run 'agent-vault scan' first.[/red]")
+        return
+
+    console.print(f"[*] Checking {len(sessions)} sessions...")
+    seen = set()
+    newly_processed = 0
+
+    with console.status("[bold green]Extracting and cleaning session transcripts...") as status:
+        for label, session_dir in sessions:
+            conv_id = session_dir.name
+            if conv_id in seen:
+                continue
+
+            out_file = vault_dir / f"conv_{conv_id}.md"
+            t_file = session_dir / ".system_generated" / "logs" / "transcript.jsonl"
+
+            # Incremental check: if card exists and is newer than transcript, skip expensive parsing
+            if not force and out_file.exists() and t_file.exists():
+                try:
+                    if out_file.stat().st_mtime >= t_file.stat().st_mtime:
+                        seen.add(conv_id)
+                        continue
+                except Exception:
+                    pass
+
+            parsed = extractor.parse_session(session_dir)
+            if not parsed or not parsed["turns"]:
+                continue
+
+            md_content = extractor.render_markdown(conv_id, label, parsed)
+            out_file.write_text(md_content, encoding="utf-8")
+
+            seen.add(conv_id)
+            newly_processed += 1
+
+    # Master INDEX.md
+    vault_index = rebuild_index_file(vault_dir)
+    console.print(f"[green][+] Vault updated: {newly_processed} new/modified cards ({len(vault_index)} total in INDEX.md)[/green]")
 
     # Build Graph
     with console.status("[bold cyan]Constructing Knowledge Graph & Community Clusters...") as status:
@@ -132,6 +162,75 @@ def build(output):
         console.print("    Please install Graphify: [bold cyan]uv tool install graphifyy[/bold cyan] (or [bold cyan]pip install graphifyy[/bold cyan])")
         console.print("    Then re-run: [bold]agent-vault build[/bold]")
     console.print(f"\n[cyan]Tip: Run [bold]agent-vault view[/bold] to open your interactive graph in the browser.[/cyan]")
+
+@main.command()
+@click.option("--output", "-o", type=click.Path(), default=None, help="Vault directory.")
+@click.option("--interval", "-i", type=int, default=15, help="Polling interval in seconds (default: 15).")
+def watch(output, interval):
+    """Continuously monitor agent session directories for new chats and auto-update the vault."""
+    vault_dir = Path(output) if output else get_default_vault_dir()
+    vault_dir.mkdir(parents=True, exist_ok=True)
+
+    console.print(Panel.fit(
+        f"[bold cyan]Agent-Vault Background Watcher[/bold cyan]\n"
+        f"Monitoring active agent sources every [green]{interval}s[/green]...\n"
+        f"Destination Vault: [dim]{vault_dir}[/dim]\n"
+        f"Press [bold red]Ctrl+C[/bold red] to stop.",
+        border_style="cyan"
+    ))
+
+    extractor = AntigravityExtractor()
+    known_mtimes = {}
+
+    # Initialize known mtimes from existing vault cards
+    sources = discover_antigravity_sources()
+    for _, brain_dir in sources:
+        if not brain_dir.exists():
+            continue
+        for conv_dir in brain_dir.iterdir():
+            if conv_dir.is_dir():
+                t_path = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+                out_card = vault_dir / f"conv_{conv_dir.name}.md"
+                if t_path.exists() and out_card.exists() and out_card.stat().st_mtime >= t_path.stat().st_mtime:
+                    known_mtimes[str(t_path)] = t_path.stat().st_mtime
+
+    console.print(f"[dim]Tracking {len(known_mtimes)} existing synced sessions. Awaiting updates...[/dim]")
+
+    try:
+        while True:
+            updated_sessions = []
+            sources = discover_antigravity_sources()
+            for label, brain_dir in sources:
+                if not brain_dir.exists():
+                    continue
+                for conv_dir in brain_dir.iterdir():
+                    if conv_dir.is_dir():
+                        t_path = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+                        if t_path.exists():
+                            mtime = t_path.stat().st_mtime
+                            if str(t_path) not in known_mtimes or mtime > known_mtimes[str(t_path)]:
+                                updated_sessions.append((label, conv_dir, t_path, mtime))
+
+            if updated_sessions:
+                console.print(f"\n[bold green]Detected {len(updated_sessions)} new/updated agent session(s)![/bold green] Syncing to vault...")
+                for label, conv_dir, t_path, mtime in updated_sessions:
+                    conv_id = conv_dir.name
+                    parsed = extractor.parse_session(conv_dir)
+                    if parsed and parsed.get("turns"):
+                        md_content = extractor.render_markdown(conv_id, label, parsed)
+                        out_file = vault_dir / f"conv_{conv_id}.md"
+                        out_file.write_text(md_content, encoding="utf-8")
+                        known_mtimes[str(t_path)] = mtime
+                        console.print(f"  [cyan]✓[/cyan] Synced: [bold]{parsed['title'][:55]}[/bold] (`{conv_id[:8]}`)")
+
+                # Refresh Index and Graph
+                rebuild_index_file(vault_dir)
+                build_knowledge_graph(vault_dir)
+                console.print(f"[green]✓ Vault & Knowledge Graph updated.[/green]\n")
+
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Watcher stopped.[/yellow]")
 
 @main.command()
 @click.option("--dir", "-d", type=click.Path(), default=None, help="Vault directory.")
@@ -163,10 +262,11 @@ def view(dir):
 @main.command()
 @click.argument("query", nargs=-1, required=True)
 @click.option("--limit", "-l", default=5, help="Number of results to show.")
-def search(query, limit):
-    """Search past agent solutions by keyword or phrase."""
+@click.option("--no-recency", is_flag=True, help="Disable recency decay weighting (pure lexical ranking).")
+def search(query, limit, no_recency):
+    """Search past agent solutions by keyword or phrase with recency weighting."""
     query_str = " ".join(query).strip()
-    results = search_vault(query_str, limit=limit)
+    results = search_vault(query_str, limit=limit, recency_boost=not no_recency)
     if not results:
         console.print(f"[yellow]No past solutions found matching '{query_str}'.[/yellow]")
         return
@@ -174,14 +274,25 @@ def search(query, limit):
     table = Table(title=f"Results for '{query_str}'", show_header=True, header_style="bold green")
     table.add_column("ID", style="bold cyan", width=10)
     table.add_column("Date", style="dim", width=12)
-    table.add_column("Conversation Topic", width=36)
+    table.add_column("Score", style="bold yellow", justify="right", width=8)
+    table.add_column("Conversation Topic", width=32)
     table.add_column("Snippet")
 
     for r in results:
-        table.add_row(r["conversation_id"][:8], r["date"][:10], r["title"][:34], r["snippet"][:100] + "...")
+        table.add_row(r["conversation_id"][:8], r["date"][:10], str(r["score"]), r["title"][:30], r["snippet"][:100] + "...")
 
     console.print(table)
     console.print("\n[dim]Tip: Run [bold cyan]agent-vault show <ID>[/bold cyan] to view the full dev card & code solution.[/dim]")
+
+@main.command()
+@click.argument("query", nargs=-1, required=True)
+@click.option("--limit", "-l", default=5, help="Number of results to show.")
+def artifacts(query, limit):
+    """Search specifically through generated media, images, mockups, and artifacts across past sessions."""
+    from rich.markdown import Markdown
+    query_str = " ".join(query).strip()
+    res = find_artifacts(query_str, limit=limit)
+    console.print(Markdown(res))
 
 @main.command()
 @click.argument("conv_id")

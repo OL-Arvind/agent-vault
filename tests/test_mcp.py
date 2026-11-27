@@ -26,6 +26,8 @@ def test_create_mcp_server_and_tool_annotations():
             "get_past_solution_details",
             "get_file_past_context",
             "search_past_commits",
+            "search_past_artifacts",
+            "vault_lookup",
             "query_knowledge_graph",
         ]
 
@@ -50,6 +52,8 @@ def test_mcp_tool_execution(tmp_path: Path):
         "### Key Files & Modules Referenced\n"
         "- `src/docker-compose.yml`\n"
         "- `src/server.ts`\n\n"
+        "### Generated Media & Artifacts\n"
+        "- `[media]` `public/assets/brand/docker_architecture.png`\n\n"
         "### Key Commands Executed\n"
         "- `git commit -m \"fix(docker): configure production ports\"`\n\n"
         "---\n\n"
@@ -100,6 +104,9 @@ def test_mcp_tool_execution(tmp_path: Path):
         commits_res = detail_tool.fn(conversation_id="deploy99", section="commits")
         assert "fix(docker): configure production ports" in commits_res
 
+        art_res = detail_tool.fn(conversation_id="deploy99", section="artifacts")
+        assert "docker_architecture.png" in art_res
+
         # 3. Test get_file_past_context
         file_ctx_tool = server._tool_manager.get_tool("get_file_past_context")
         f_res = file_ctx_tool.fn(file_path="src/docker-compose.yml")
@@ -114,7 +121,19 @@ def test_mcp_tool_execution(tmp_path: Path):
         c_res = commit_tool.fn(query="production ports")
         assert "fix(docker): configure production ports" in c_res
 
-        # 5. Test query_knowledge_graph
+        # 5. Test search_past_artifacts
+        art_tool = server._tool_manager.get_tool("search_past_artifacts")
+        a_res = art_tool.fn(query="architecture")
+        assert "docker_architecture.png" in a_res
+
+        # 6. Test vault_lookup
+        lookup_tool = server._tool_manager.get_tool("vault_lookup")
+        l_res = lookup_tool.fn(query="docker")
+        assert "Docker Production Setup" in l_res
+        assert "Relevant Commits" in l_res
+        assert "Relevant Media & Artifacts" in l_res
+
+        # 7. Test query_knowledge_graph
         graph_tool = server._tool_manager.get_tool("query_knowledge_graph")
         g_neighbors = graph_tool.fn(query="docker", mode="neighbors")
         assert "Docker Production Setup" in g_neighbors

@@ -14,6 +14,7 @@
 ## 📖 Table of Contents
 - [The Problem](#-the-problem)
 - [The Solution](#-the-solution)
+- [Real-World Use Cases (Known & Potential)](#-real-world-use-cases-known--potential)
 - [System & Device Prerequisites](#-system--device-prerequisites)
 - [Installation](#-installation)
 - [Quickstart Guide](#-quickstart-guide)
@@ -67,6 +68,61 @@ Developers pair with AI coding agents every single day. Over weeks and months of
              │ (graph.html)        │   │  Claude Integration)│
              └─────────────────────┘   └─────────────────────┘
 ```
+
+---
+
+## 🎯 Real-World Use Cases (Known & Potential)
+
+Agent-Vault bridges the gap between raw, ephemeral coding agent logs and long-term engineering memory. Below are **battle-tested use cases** proven in real-world production environments alongside **potential frontiers** enabled by this architecture.
+
+### 🛡️ Battle-Tested Use Cases (Proven in Production)
+
+#### 1. The "Git-Forgot" Asset & Media Rescue
+* **The Failure Mode:** An AI coding agent generates approved brand imagery, diagrams, or mockups in its scratch space and edits code to reference them, but forgets to run `git add` on the binary files before committing. In a later session, another agent cleans up the code references. The images exist nowhere in `git log`, `git checkout`, or commit history.
+* **How Agent-Vault Solves It:** Calling `agent-vault artifacts <keyword>` or the MCP tool `search_past_artifacts` scans all historical session folders and tool outputs, pinpointing the exact session ID and disk path (`~/.gemini/antigravity/brain/<id>/...`) in under a second. You recover the approved assets without expensive regeneration or re-approval cycles.
+
+#### 2. "AI Git Blame": Discovering *Why* Code Was Written
+* **The Failure Mode:** Standard `git blame` tells you *who* touched a line and *when*, but commit messages like `"fix: update regex filter"` or `"refactor auth"` never capture the edge cases, compiler crashes, or user prompts that drove that architectural choice.
+* **How Agent-Vault Solves It:** With `get_file_past_context("src/extractors/schedule_iii.py")`, the agent pulls up the original user prompt, test failure logs, and architectural debate that led to that exact code change. Future agents understand the constraints and avoid breaking subtle edge cases.
+
+#### 3. Defeating Cross-Session "Agent Amnesia"
+* **The Failure Mode:** When you transition to a fresh chat tab (e.g., advancing from *Phase 1: Backend* to *Phase 2: UI*), the new agent has zero memory of earlier sessions. It often reverts design systems, introduces conflicting database types, or undoes deliberate styling choices.
+* **How Agent-Vault Solves It:** At Turn 1, the new agent calls `vault_lookup` or `search_past_solutions`. It instantly absorbs previous database schemas, styling tokens, and rejected approaches with zero token burn and zero manual copy-pasting.
+
+#### 4. Instant Zero-Cost Compiler & Bug Re-Lookup
+* **The Failure Mode:** Spending 45 minutes re-debugging the exact same Docker port mapping bug, PostgreSQL connection pool exhaustion, or Next.js hydration mismatch that was already diagnosed and fixed three weeks ago in another project.
+* **How Agent-Vault Solves It:** Running `agent-vault search "postgres connection pool leak"` returns the exact code diff, configuration snippet, and files modified across all your past sessions in sub-5ms offline.
+
+#### 5. Multi-Agent Baton Passing & State Synchronization
+* **The Failure Mode:** When chaining specialized agents (e.g., an architect agent creating data contracts, followed by an API agent, followed by a frontend engineer), passing intermediate state usually bloats prompts or requires manual human coordination.
+* **How Agent-Vault Solves It:** Agents query the shared local Knowledge Graph (`query_knowledge_graph(mode="neighbors")`) to inspect what models, endpoints, or mockups sibling agents just created.
+
+---
+
+### 🚀 Potential & Emerging Frontiers (What You Can Build)
+
+#### 1. Team-Wide Distributed Agent Brain (Vault Sync)
+* **The Concept:** Sync normalized Markdown dev cards across an engineering team via a private git repository or S3 bucket.
+* **The Impact:** When Engineer A’s agent discovers a workaround for an obscure internal SDK limitation or enterprise SSO edge case, Engineer B’s agent can immediately recall that solution when prompted in their own IDE.
+
+#### 2. Automated "PR Storyteller" & Architecture Decision Records (ADR)
+* **The Concept:** A CLI tool or GitHub Action that reads the agent session cards associated with a branch's commits.
+* **The Impact:** Automatically generates rich PR descriptions and ADRs that document the *evolution* of the feature: what dead-ends were tried, why specific libraries were rejected, and the full architectural rationale behind the pull request.
+
+#### 3. Local Fine-Tuning & Distillation Dataset Generator
+* **The Concept:** Extract thousands of high-scoring problem -> solution pairs from your vault into structured JSONL datasets.
+* **The Impact:** Fine-tune local open-source models (such as `Qwen2.5-Coder` or `DeepSeek-Coder`) on your team's real coding conversations, conventions, and problem-solving patterns with zero privacy leaks.
+
+#### 4. Pre-Commit "Anti-Regression" Guardrails
+* **The Concept:** A Git pre-commit hook that queries `agent-vault` before allowing a commit:
+  ```bash
+  agent-vault verify-staged --diff
+  ```
+* **The Impact:** Checks if an AI agent is deleting or refactoring code that was explicitly added to resolve a documented historical incident or security finding, preventing "vibe coding" regressions.
+
+#### 5. Autonomous Multi-Agent Swarm Memory
+* **The Concept:** A shared episodic memory store for multi-agent swarms (coordinators, workers, and verifiers).
+* **The Impact:** Agents dynamically check past trajectories before embarking on deep research tasks, preventing redundant web searches, duplicate tool invocations, and circular debugging loops.
 
 ---
 

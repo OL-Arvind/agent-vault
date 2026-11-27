@@ -1,5 +1,7 @@
 import json
 import re
+import math
+from datetime import datetime, timezone
 from pathlib import Path
 from collections import Counter
 from typing import List, Dict, Any, Optional
@@ -15,6 +17,43 @@ READ_ONLY_TOOL_ANNOTATIONS = {
 }
 
 _GRAPH_CACHE: Optional[Dict[str, Any]] = None
+
+def parse_iso_date(date_str: str) -> Optional[datetime]:
+    """Parses various date/timestamp formats into a timezone-aware UTC datetime."""
+    if not date_str or date_str == "Unknown":
+        return None
+    clean = date_str.strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(clean[:19], fmt[:len(clean[:19])])
+            return dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            continue
+    m = re.search(r'(\d{4})-(\d{2})-(\d{2})', clean)
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
+        except Exception:
+            pass
+    return None
+
+def compute_recency_multiplier(session_dt: Optional[datetime], now_dt: Optional[datetime] = None) -> float:
+    """
+    Computes an exponential decay multiplier based on session age.
+    Recent sessions (< 3 days) receive a significant relevance boost.
+    Older sessions smoothly decay toward baseline, preventing ancient verbose sessions from drowning out fresh fixes.
+    """
+    if not session_dt:
+        return 0.75
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+
+    delta_days = max(0.0, (now_dt - session_dt).total_seconds() / 86400.0)
+    # Exponential half-life of 30 days
+    decay = math.exp(-0.0231 * delta_days)
+    recent_bonus = 0.8 if delta_days <= 2.0 else (0.35 if delta_days <= 7.0 else 0.0)
+    multiplier = (0.35 + 0.65 * decay) + recent_bonus
+    return max(0.2, min(2.5, multiplier))
 
 def get_cached_graph(vault_dir: Path) -> Optional[Dict[str, Any]]:
     """Loads and caches graph.json in memory for rapid repeated graph queries."""
@@ -32,8 +71,8 @@ def get_cached_graph(vault_dir: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
-def search_vault(query: str, vault_dir: Path = None, limit: int = 5) -> List[Dict[str, Any]]:
-    """Searches past sessions with section-weighted ranking (Title > Files/Commits > Body)."""
+def search_vault(query: str, vault_dir: Path = None, limit: int = 5, recency_boost: bool = True) -> List[Dict[str, Any]]:
+    """Searches past sessions with section-weighted ranking and recency decay."""
     if vault_dir is None:
         vault_dir = get_default_vault_dir()
 
@@ -69,16 +108,28 @@ def search_vault(query: str, vault_dir: Path = None, limit: int = 5) -> List[Dic
             if commands_match:
                 commands_section = commands_match.group(1).lower()
 
-            # Weighted scoring: Title (10x), Files (5x), Commands (5x), Body (1x)
-            score = 0.0
+            artifacts_section = ""
+            artifacts_match = re.search(r'### Generated Media & Artifacts\n(.*?)(?=\n###|\n---|\n##)', content, re.DOTALL)
+            if artifacts_match:
+                artifacts_section = artifacts_match.group(1).lower()
+
+            # Weighted scoring: Title (10x), Files (5x), Commands (5x), Artifacts (5x), Body (1x)
+            base_score = 0.0
             for tok in tokens:
                 title_hits = lower_title.count(tok)
                 files_hits = files_section.count(tok)
                 commands_hits = commands_section.count(tok)
+                artifacts_hits = artifacts_section.count(tok)
                 body_hits = lower_content.count(tok)
-                score += (10.0 * title_hits) + (5.0 * files_hits) + (5.0 * commands_hits) + (1.0 * body_hits)
+                base_score += (10.0 * title_hits) + (5.0 * files_hits) + (5.0 * commands_hits) + (5.0 * artifacts_hits) + (1.0 * body_hits)
 
-            if score > 0:
+            if base_score > 0:
+                final_score = base_score
+                if recency_boost:
+                    dt = parse_iso_date(date_val)
+                    mult = compute_recency_multiplier(dt)
+                    final_score = round(base_score * mult, 2)
+
                 # Extract clean excerpt around first token match
                 idx = min((lower_content.find(tok) for tok in tokens if tok in lower_content), default=0)
                 start = max(0, idx - 100)
@@ -89,7 +140,8 @@ def search_vault(query: str, vault_dir: Path = None, limit: int = 5) -> List[Dic
                     "conversation_id": fpath.stem.replace("conv_", ""),
                     "title": title,
                     "date": date_val,
-                    "score": round(score, 2),
+                    "score": round(final_score, 2),
+                    "base_score": round(base_score, 2),
                     "snippet": f"...{snippet}...",
                     "file_path": str(fpath.resolve())
                 })
@@ -124,6 +176,11 @@ def extract_card_section(content: str, section: str = "summary") -> str:
 
     if sec in ("commits", "commands"):
         return f"# Key Commands / Commits: {title} ({date_val})\n\n{commands_text if commands_text else 'No commands recorded.'}"
+
+    if sec in ("artifacts", "media"):
+        artifacts_match = re.search(r'### Generated Media & Artifacts\n(.*?)(?=\n###|\n---|\n##)', content, re.DOTALL)
+        artifacts_text = artifacts_match.group(1).strip() if artifacts_match else ""
+        return f"# Generated Media & Artifacts: {title} ({date_val})\n\n{artifacts_text if artifacts_text else 'No media or artifacts recorded in this session.'}"
 
     if sec.startswith("turn_"):
         turn_num = sec.replace("turn_", "").strip()
@@ -310,6 +367,97 @@ def find_commits(query: str, vault_dir: Path = None, limit: int = 5) -> str:
     return "\n".join(out)
 
 
+def find_artifacts(query: str, vault_dir: Path = None, limit: int = 5) -> str:
+    """Searches specifically through generated media, images, mockups, and artifacts across past sessions."""
+    if vault_dir is None:
+        vault_dir = get_default_vault_dir()
+
+    tokens = [t.lower() for t in query.split() if len(t) > 2]
+    if not tokens:
+        tokens = [query.lower()]
+
+    matches = []
+    for fpath in vault_dir.glob("conv_*.md"):
+        try:
+            content = fpath.read_text(encoding="utf-8", errors="ignore")
+            artifacts_match = re.search(r'### Generated Media & Artifacts\n(.*?)(?=\n###|\n---|\n##)', content, re.DOTALL)
+            if not artifacts_match:
+                continue
+
+            artifacts_text = artifacts_match.group(1)
+            lower_artifacts = artifacts_text.lower()
+
+            title_match = re.search(r'^#\s+(.+)$', content, re.MULTILINE)
+            title = title_match.group(1).strip() if title_match else fpath.stem
+            date_match = re.search(r'\*\*Date:\*\*\s*(.+)$', content, re.MULTILINE)
+            date_val = date_match.group(1).strip() if date_match else "Unknown"
+
+            matching_artifacts = []
+            for line in artifacts_text.splitlines():
+                cleaned = line.strip('- `').strip('`')
+                if any(tok in cleaned.lower() for tok in tokens) or any(tok in title.lower() for tok in tokens):
+                    matching_artifacts.append(cleaned)
+
+            if matching_artifacts:
+                matches.append({
+                    "date": date_val,
+                    "id": fpath.stem.replace("conv_", ""),
+                    "title": title,
+                    "artifacts": matching_artifacts
+                })
+        except Exception:
+            continue
+
+    if not matches:
+        return f"No past media or artifacts found matching: '{query}'"
+
+    matches.sort(key=lambda x: x["date"], reverse=True)
+    out = [f"## Past Media & Artifacts Matching `{query}`\n"]
+    for m in matches[:limit]:
+        out.append(f"### [{m['date'][:10]}] {m['title']} (`{m['id'][:8]}`)")
+        for a in m["artifacts"]:
+            out.append(f"- {a}")
+        out.append("")
+
+    return "\n".join(out)
+
+
+def run_vault_lookup(query: str, vault_dir: Path = None, limit: int = 3) -> str:
+    """Unified one-stop lookup across solutions, commits, and media/artifacts to eliminate agent query fatigue."""
+    if vault_dir is None:
+        vault_dir = get_default_vault_dir()
+
+    solutions = search_vault(query, vault_dir=vault_dir, limit=limit, recency_boost=True)
+    commits_text = find_commits(query, vault_dir=vault_dir, limit=limit)
+    artifacts_text = find_artifacts(query, vault_dir=vault_dir, limit=limit)
+
+    out = [f"# Unified Vault Lookup for `{query}`\n"]
+
+    out.append("### 1. Top Past Solutions")
+    if solutions:
+        for s in solutions:
+            out.append(f"- **[{s['date'][:10]}] {s['title']}** (`{s['conversation_id'][:8]}`) [Score: {s['score']}]")
+            out.append(f"  *Snippet:* {s['snippet']}")
+    else:
+        out.append("- *No direct solution matches found.*")
+    out.append("")
+
+    out.append("### 2. Relevant Commits & Commands")
+    if "No past commits found" not in commits_text:
+        out.append(commits_text)
+    else:
+        out.append("- *No direct commit matches found.*")
+    out.append("")
+
+    out.append("### 3. Relevant Media & Artifacts")
+    if "No past media or artifacts found" not in artifacts_text:
+        out.append(artifacts_text)
+    else:
+        out.append("- *No direct media or artifact matches found.*")
+
+    return "\n".join(out)
+
+
 def query_graph(query: str, mode: str = "neighbors", vault_dir: Path = None, limit: int = 10) -> str:
     """Queries the Graphify 3D Knowledge Graph (nodes, edges, communities) directly via MCP."""
     if vault_dir is None:
@@ -320,7 +468,7 @@ def query_graph(query: str, mode: str = "neighbors", vault_dir: Path = None, lim
         return "Knowledge Graph (graph.json) not found in vault. Run 'agent-vault build' first."
 
     nodes = data.get("nodes", [])
-    links = data.get("links", [])
+    links = data.get("links") or data.get("edges") or []
     q_lower = query.strip().lower()
     mode_clean = mode.strip().lower()
 
@@ -457,6 +605,16 @@ def create_mcp_server():
     def search_past_commits(query: str, limit: int = 5) -> str:
         """Search specifically through Git commit messages and terminal commands executed across past agent sessions."""
         return find_commits(query, limit=limit)
+
+    @mcp.tool(annotations=READ_ONLY_TOOL_ANNOTATIONS)
+    def search_past_artifacts(query: str, limit: int = 5) -> str:
+        """Search specifically through generated media, images, diagrams, mockups, and artifacts across past sessions."""
+        return find_artifacts(query, limit=limit)
+
+    @mcp.tool(annotations=READ_ONLY_TOOL_ANNOTATIONS)
+    def vault_lookup(query: str, limit: int = 3) -> str:
+        """Unified one-stop lookup across solutions, commits, files, and artifacts in a single call to eliminate agent query fatigue."""
+        return run_vault_lookup(query, limit=limit)
 
     @mcp.tool(annotations=READ_ONLY_TOOL_ANNOTATIONS)
     def query_knowledge_graph(query: str, mode: str = "neighbors", limit: int = 10) -> str:

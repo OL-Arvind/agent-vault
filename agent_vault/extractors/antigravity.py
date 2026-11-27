@@ -6,6 +6,19 @@ from typing import List, Dict, Any, Optional
 from agent_vault.extractors.base import BaseExtractor
 from agent_vault.config import discover_antigravity_sources
 
+MEDIA_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.svg', '.gif', '.ico', '.pdf', '.mp4', '.webm'}
+DOC_EXTENSIONS = {'.html', '.csv', '.xlsx', '.docx', '.pptx', '.json', '.txt'}
+
+def get_file_type_badge(path_str: str) -> str:
+    ext = Path(path_str).suffix.lower()
+    if ext in MEDIA_EXTENSIONS:
+        return "[media]"
+    elif ext in DOC_EXTENSIONS:
+        return "[document]"
+    elif ext in {'.py', '.sh', '.ts', '.js', '.sql', '.ps1'}:
+        return "[script]"
+    return "[artifact]"
+
 def normalize_path(p_str: str) -> str:
     return p_str.replace('\\\\', '/').replace('\\', '/').strip('\"\'')
 
@@ -57,7 +70,22 @@ class AntigravityExtractor(BaseExtractor):
         current_turn = None
         all_files_touched = set()
         all_commands_run = set()
+        all_artifacts = set()
         convo_title = None
+
+        # 1. Discover session-local files/artifacts
+        try:
+            for item in session_dir.iterdir():
+                if item.name.startswith('.'):
+                    continue
+                if item.is_file():
+                    all_artifacts.add(str(item.resolve()))
+                elif item.is_dir() and item.name in ('scratch', 'artifacts', 'references', 'uploads'):
+                    for sub_item in item.iterdir():
+                        if sub_item.is_file() and not sub_item.name.startswith('.'):
+                            all_artifacts.add(str(sub_item.resolve()))
+        except Exception:
+            pass
 
         try:
             with open(transcript_path, 'r', encoding='utf-8', errors='ignore') as f:
@@ -106,11 +134,15 @@ class AntigravityExtractor(BaseExtractor):
                         for tc in entry.get('tool_calls', []):
                             args = tc.get('args', {})
                             tc_name = tc.get('name', '')
-                            for key in ['AbsolutePath', 'TargetFile', 'path', 'file_path', 'SearchPath']:
+                            for key in ['AbsolutePath', 'TargetFile', 'path', 'file_path', 'SearchPath', 'Path']:
                                 if key in args:
                                     val = str(args[key]).strip('\"\'')
                                     if val and len(val) < 250 and not val.startswith('tmp'):
-                                        all_files_touched.add(val)
+                                        if '.system_generated' not in val.lower():
+                                            all_files_touched.add(val)
+                                            ext = Path(val).suffix.lower()
+                                            if ext in MEDIA_EXTENSIONS or ext in DOC_EXTENSIONS or 'scratch' in val.lower() or ('brain' in val.lower() and '.system_generated' not in val.lower()):
+                                                all_artifacts.add(val)
                             if tc_name == 'run_command' and 'CommandLine' in args:
                                 cmd = str(args['CommandLine']).strip('\"\'')
                                 if cmd and len(cmd) < 200:
@@ -129,7 +161,8 @@ class AntigravityExtractor(BaseExtractor):
             'title': convo_title or 'Untitled Conversation',
             'turns': turns,
             'all_files': sorted(list(all_files_touched)),
-            'all_commands': sorted(list(all_commands_run))
+            'all_commands': sorted(list(all_commands_run)),
+            'all_artifacts': sorted(list(all_artifacts))
         }
 
     def render_markdown(self, conv_id: str, source_label: str, data: Dict[str, Any]) -> str:
@@ -143,6 +176,13 @@ class AntigravityExtractor(BaseExtractor):
             f"- **Source:** `{source_label}`",
             f"- **Date:** {first_ts}",
         ]
+
+        if data.get('all_artifacts'):
+            md_lines.append("\n### Generated Media & Artifacts")
+            for art in data['all_artifacts']:
+                norm_art = normalize_path(art)
+                badge = get_file_type_badge(norm_art)
+                md_lines.append(f"- `{badge}` `{norm_art}`")
 
         if data['all_files']:
             md_lines.append("\n### Key Files & Modules Referenced")
