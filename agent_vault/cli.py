@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.panel import Panel
 
-from agent_vault.config import discover_antigravity_sources, get_default_vault_dir
+from agent_vault.config import discover_antigravity_sources, get_default_vault_dir, get_home_dir
 from agent_vault.extractors.antigravity import AntigravityExtractor
 from agent_vault.extractors.claude_code import ClaudeCodeExtractor
 from agent_vault.graph import build_knowledge_graph
@@ -430,6 +430,73 @@ def ask(query, provider, model, key, limit):
         console.print("\n[dim]Sources Consulted:[/dim]")
         for s in res["sources"]:
             console.print(f"  [dim]&bull; [{s['date'][:10]}] [cyan]{s['title'][:40]}[/cyan] (`agent-vault show {s['id'][:8]}`)[/dim]")
+
+def get_skill_content() -> str:
+    """Retrieve the bundled SKILL.md content."""
+    res_path = Path(__file__).parent / "resources" / "SKILL.md"
+    if res_path.exists():
+        return res_path.read_text(encoding="utf-8")
+    repo_path = Path(__file__).parent.parent / "skills" / "agent-vault" / "SKILL.md"
+    if repo_path.exists():
+        return repo_path.read_text(encoding="utf-8")
+    try:
+        import importlib.resources as pkg_resources
+        return pkg_resources.read_text("agent_vault.resources", "SKILL.md", encoding="utf-8")
+    except Exception:
+        pass
+    raise FileNotFoundError("Could not find bundled SKILL.md")
+
+@main.command("install-skill")
+@click.option("--local", is_flag=True, help="Install to current project directory (.agent/skills and .claude/skills) instead of global.")
+@click.option("--dest", type=click.Path(), help="Custom destination directory to install the SKILL.md file.")
+def install_skill(local: bool, dest: str = None):
+    """Install the agent-vault intelligence skill for Antigravity, Claude Code, and other AI agents."""
+    try:
+        content = get_skill_content()
+    except Exception as e:
+        console.print(f"[bold red]Failed to load SKILL.md:[/bold red] {e}")
+        return
+
+    console.print(Panel.fit(
+        "[bold cyan]Agent-Vault Skill Installer[/bold cyan]\n"
+        "Installing the agent-vault skill playbook so AI agents know how to search and recall past solutions...",
+        border_style="cyan"
+    ))
+
+    targets = []
+    if dest:
+        dest_path = Path(dest)
+        if dest_path.is_file():
+            targets.append(("Custom Target", dest_path))
+        else:
+            targets.append(("Custom Target", dest_path / "SKILL.md"))
+    elif local:
+        cwd = Path.cwd()
+        targets.append(("Local Project (.agent)", cwd / ".agent" / "skills" / "agent-vault" / "SKILL.md"))
+        targets.append(("Local Project (.claude)", cwd / ".claude" / "skills" / "agent-vault" / "SKILL.md"))
+    else:
+        home = get_home_dir()
+        targets.append(("Google Antigravity", home / ".gemini" / "config" / "skills" / "agent-vault" / "SKILL.md"))
+        targets.append(("Claude Code", home / ".claude" / "skills" / "agent-vault" / "SKILL.md"))
+
+    installed_count = 0
+    for label, target_path in targets:
+        try:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(content, encoding="utf-8")
+            console.print(f"  [bold green][+][/bold green] Installed for [bold]{label}[/bold]: [dim]{target_path}[/dim]")
+            installed_count += 1
+        except Exception as e:
+            console.print(f"  [bold yellow][!][/bold yellow] Could not write to {label} ({target_path}): {e}")
+
+    if installed_count > 0:
+        console.print(Panel.fit(
+            "[bold green][✓] Agent Skill successfully installed![/bold green]\n\n"
+            "You can now trigger it in your chats with:\n"
+            "  • [bold cyan]@agent-vault[/bold cyan] [italic]check how we configured the connection pool before[/italic]\n"
+            "  • [bold cyan]@agent-vault[/bold cyan] [italic]why was this file written this way?[/italic]",
+            border_style="green"
+        ))
 
 @main.command()
 def mcp():

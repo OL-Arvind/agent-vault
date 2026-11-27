@@ -41,7 +41,8 @@ knowledge_vault/
 graphify-out/
 *.db
 .graphify_*
-agent-vault/
+/agent-vault/
+!skills/agent-vault/
 
 # IDE / Editor
 .vscode/

@@ -307,6 +307,7 @@ agent-vault search "postgres connection pool"
 | `agent-vault show` | `<conv_id> [--open, -o]` | Renders the full unabridged Markdown Dev Card in your terminal, or opens it in your editor. |
 | `agent-vault ask` | `<query> [-p provider] [-m model]` | Ask natural-language questions and synthesize AI answers across your vault. |
 | `agent-vault mcp` | None | Starts the Model Context Protocol (MCP) stdio server for live AI agent integration. |
+| `agent-vault install-skill`| `[--local] [--dest <dir>]` | Installs the Agent-Vault intelligence skill for Google Antigravity, Claude Code, and other AI agents. |
 
 ---
 
@@ -314,17 +315,19 @@ agent-vault search "postgres connection pool"
 
 Agent-Vault offers two complementary ways to query and synthesize insights across your past sessions:
 
-### Option 1: Connect to Your Existing AI Agents via MCP (Zero API Cost)
+### Option 1: Connect to Your Existing AI Agents via MCP & Skill (Zero API Cost)
 
-If you already use an AI coding agent or personal assistant, you don't need any extra API keys. Agent-Vault includes native **Model Context Protocol (MCP)** support. Your agent uses its own reasoning engine to search and recall past solutions on demand.
+If you already use an AI coding agent or personal assistant, you don't need any extra API keys. Agent-Vault combines a native **Model Context Protocol (MCP)** server with an **Agent Skill Playbook**:
+* **The MCP Server (The Hands):** Exposes high-performance retrieval tools (`search_past_solutions`, `get_file_past_context`, `vault_lookup`, etc.).
+* **The Agent Skill (The Brain):** Teaches the agent **when** to search, **how** to construct sub-millisecond Porter-stemmed FTS5 queries, and **how** to protect your token budget using 50-line summary cards.
 
 Works out of the box with:
-* **Google Antigravity** (Desktop & CLI)
+* **Google Antigravity** (Desktop, CLI, & IDE)
 * **Claude Code** (Anthropic)
 * **Cursor & Windsurf**
 * **Meta Muse & Personal AI Assistants** (Any assistant supporting MCP stdio connectors)
 
-#### Adding to your agent's MCP config (`mcp_config.json`):
+#### Step 1: Add to your agent's MCP config (`mcp_config.json`)
 ```json
 {
   "mcpServers": {
@@ -336,10 +339,19 @@ Works out of the box with:
 }
 ```
 
-#### What you can ask your agent:
-> *"Search my vault: what repeated architectural patterns or attendance features did we build in July?"*
-> *"Have we solved a PostgreSQL connection pool leak before? Show me the exact code we used."*
-> *"What past agent sessions touched `AttendanceRosterCard.tsx`, and what commits were made?"*
+#### Step 2: Install the Agent Skill ("The Playbook")
+Run the one-command installer to automatically detect your installed agent platforms (Antigravity & Claude Code) and configure the skill:
+```bash
+agent-vault install-skill
+```
+*(Or install locally inside your current workspace: `agent-vault install-skill --local`)*
+
+#### Step 3: Trigger in Chat with `@agent-vault`
+Now you can tag `@agent-vault` or ask questions naturally in your IDE:
+> *"@agent-vault check how we fixed the Docker postgres port collision in July"*  
+> *"@agent-vault why was `src/auth/session.ts` written this way? Check past context."*  
+> *"@agent-vault search my vault: what attendance modal components have we built before?"*  
+> *"@agent-vault find the lost mockup image we generated for the analytics dashboard"*
 
 #### Native MCP Tools Exposed to AI Agents:
 | Tool Name | Key Arguments | Description |
