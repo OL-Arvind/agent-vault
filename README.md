@@ -348,6 +348,8 @@ Works out of the box with:
 | `get_past_solution_details` | `conversation_id`, `section='summary'` | Token-efficient dev card reader (`summary` [default, ~50 lines], `full`, `files`, `commits`, `turn_N`). |
 | `get_file_past_context` | `file_path`, `limit=5` | **AI Git Blame**: Chronological timeline of past agent sessions and git commits that touched a file. |
 | `search_past_commits` | `query`, `limit=5` | Searches specifically through Git commit messages and commands executed across past agent sessions. |
+| `search_past_artifacts` | `query`, `limit=5` | Searches specifically through generated media, images, diagrams, mockups, and artifacts across past sessions. |
+| `vault_lookup` | `query`, `limit=3` | Unified one-stop lookup across solutions, commits, files, and artifacts in a single call. |
 | `query_knowledge_graph` | `query`, `mode='neighbors'`, `limit=10` | Queries the Graphify 3D Knowledge Graph (`neighbors` connections, `communities`, or `stats` hubs). |
 
 ---

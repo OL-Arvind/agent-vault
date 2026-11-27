@@ -8,6 +8,11 @@ from agent_vault.db import sync_vault_to_db, search_vault_fts, find_file_context
 def test_secret_redaction_patterns():
     # OpenAI
     assert redact_secrets("sk-proj-1234567890abcdef1234567890") == "[REDACTED_API_KEY]"
+    # Stripe Keys
+    fake_stripe = "sk_live_" + "TESTINGFAKESECRETKEY999999"
+    fake_stripe_test = "sk_test_" + "TESTINGFAKESECRETKEY999999"
+    assert redact_secrets(fake_stripe) == "[REDACTED_STRIPE_KEY]"
+    assert redact_secrets(fake_stripe_test) == "[REDACTED_STRIPE_KEY]"
     # Google AI
     assert redact_secrets("AIzaSyAbcd1234Efgh5678Ijkl9012Mnop3456Qr") == "[REDACTED_GOOGLE_KEY]"
     # GitHub Token
@@ -19,6 +24,16 @@ def test_secret_redaction_patterns():
     # Private Key
     priv_key = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0...\n-----END RSA PRIVATE KEY-----"
     assert redact_secrets(priv_key) == "[REDACTED_PRIVATE_KEY]"
+    # Database URL with password
+    db_url = "DATABASE_URL=postgres://appuser:supersecret123@db.internal:5432/production"
+    assert redact_secrets(db_url) == "DATABASE_URL=postgres://appuser:[REDACTED_PASSWORD]@db.internal:5432/production"
+    # Raw JWT Token
+    jwt_val = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef12345678901234567890"
+    assert redact_secrets(jwt_val) == "[REDACTED_JWT_TOKEN]"
+    # Unquoted .env assignment
+    assert redact_secrets("API_KEY=myunquotedsecret12345") == "API_KEY=[REDACTED_SECRET]"
+    # Quoted .env assignment
+    assert redact_secrets('SECRET_KEY="quotedsecret12345"') == "SECRET_KEY=[REDACTED_SECRET]"
 
 def test_antigravity_extractor_parsing(tmp_path: Path):
     session_dir = tmp_path / "conv_session_1"
@@ -152,3 +167,39 @@ def test_sqlite_fts5_indexing_and_search(tmp_path: Path):
     # Query file context
     f_ctx = find_file_context_fts("deploy/Dockerfile", vault_dir=tmp_path, limit=2)
     assert "Fast Docker Deployment" in f_ctx
+
+def test_sqlite_fts5_bm25_title_vs_body_ranking(tmp_path: Path):
+    # Doc A has query in Title (weight 10.0), generic body
+    doc_a = tmp_path / "conv_title_hit.md"
+    doc_a.write_text(
+        "# Redis Cluster Architecture\n\n**Date:** 2026-11-20\n\n"
+        "---\n## Turn 1\n### User Request\nHelp configure caching.\n### Solution\nDone.\n",
+        encoding="utf-8"
+    )
+
+    # Doc B has query in Body (weight 1.0), generic title
+    doc_b = tmp_path / "conv_body_hit.md"
+    doc_b.write_text(
+        "# General Infrastructure Setup\n\n**Date:** 2026-11-20\n\n"
+        "---\n## Turn 1\n### User Request\nWe installed Redis Cluster for session persistence.\n### Solution\nConfigured successfully.\n",
+        encoding="utf-8"
+    )
+
+    sync_vault_to_db(tmp_path)
+    res = search_vault_fts("Redis Cluster", vault_dir=tmp_path, limit=2, recency_boost=False)
+    assert len(res) == 2
+    # Title hit (weight 10.0) MUST outrank body hit (weight 1.0)
+    assert res[0]["conversation_id"] == "title_hit"
+    assert res[0]["score"] > res[1]["score"]
+
+    # Test auto-sync on search when new card appears
+    doc_c = tmp_path / "conv_auto_synced.md"
+    doc_c.write_text(
+        "# Kafka Streaming Pipeline\n\n**Date:** 2026-11-22\n\n"
+        "---\n## Turn 1\n### User Request\nSetup Kafka.\n### Solution\nDone.\n",
+        encoding="utf-8"
+    )
+    # search_vault_fts detects new file and auto-syncs
+    res_c = search_vault_fts("Kafka Streaming", vault_dir=tmp_path, limit=2)
+    assert len(res_c) == 1
+    assert res_c[0]["conversation_id"] == "auto_synced"

@@ -228,7 +228,18 @@ def search_vault_fts(query: str, vault_dir: Optional[Path] = None, limit: int = 
         vault_dir = get_default_vault_dir()
 
     db_path = get_db_path(vault_dir)
-    if not db_path.exists():
+    needs_sync = not db_path.exists()
+    if not needs_sync:
+        try:
+            db_mtime = db_path.stat().st_mtime
+            for card in vault_dir.glob("conv_*.md"):
+                if card.stat().st_mtime > db_mtime:
+                    needs_sync = True
+                    break
+        except Exception:
+            needs_sync = True
+
+    if needs_sync:
         sync_vault_to_db(vault_dir)
 
     conn = get_db_connection(vault_dir)
@@ -236,11 +247,12 @@ def search_vault_fts(query: str, vault_dir: Optional[Path] = None, limit: int = 
     if not fts_match or fts_match == '""':
         return []
 
-    # Title: 10.0, Files: 5.0, Commands: 5.0, Artifacts: 5.0, Body: 1.0
+    # Columns: id (0), title (1), files (2), commands (3), artifacts (4), body (5)
+    # Weights: id=0.0, title=10.0, files=5.0, commands=5.0, artifacts=5.0, body=1.0
     sql = """
         SELECT
             c.id, c.title, c.date, c.timestamp, c.file_name, c.solution_snippet,
-            bm25(vault_fts, 10.0, 5.0, 5.0, 5.0, 1.0) AS bm25_rank,
+            bm25(vault_fts, 0.0, 10.0, 5.0, 5.0, 5.0, 1.0) AS bm25_rank,
             snippet(vault_fts, 5, '', '', '...', 25) AS excerpt
         FROM vault_fts
         JOIN conversations c ON c.id = vault_fts.id
@@ -272,7 +284,15 @@ def search_vault_fts(query: str, vault_dir: Optional[Path] = None, limit: int = 
             decay = math.exp(-0.0231 * delta_days)
             bonus = 0.8 if delta_days <= 2.0 else (0.35 if delta_days <= 7.0 else 0.0)
             mult = (0.35 + 0.65 * decay) + bonus
-            final_score = round(base_score * mult, 2)
+            final_score = base_score * mult
+
+        score_val = round(final_score, 2)
+        if score_val == 0.0 and final_score > 0.0:
+            score_val = round(final_score, 6)
+
+        base_val = round(base_score, 2)
+        if base_val == 0.0 and base_score > 0.0:
+            base_val = round(base_score, 6)
 
         snippet_text = row["excerpt"] or row["solution_snippet"] or "Session discussion"
         snippet_clean = snippet_text.replace('\n', ' ').strip()
@@ -282,8 +302,8 @@ def search_vault_fts(query: str, vault_dir: Optional[Path] = None, limit: int = 
             "conversation_id": row["id"],
             "title": row["title"],
             "date": row["date"],
-            "score": round(final_score, 2),
-            "base_score": round(base_score, 2),
+            "score": score_val,
+            "base_score": base_val,
             "snippet": f"...{snippet_clean}...",
             "file_path": str(card_path.resolve())
         })
